@@ -2,7 +2,7 @@
 # create-vm.sh — create a friend VM exactly as documented in CLAUDE.md.
 #
 # Usage: ./create-vm.sh [vm-name] [login] ['ssh-ed25519 AAAA... comment'] \
-#                        [tskey] [mem-mib] [disk-gib] [vcpus]
+#                        [tskey] [mem-mib] [disk-gib] [vcpus] [disk-folder]
 # Missing name/login/key are prompted for. The 4th (Tailscale pre-auth key)
 # is optional: without it, Tailscale is only installed over SSH — bringing
 # it up is a manual step for Carlos afterwards (see "Tailscale (manual
@@ -12,7 +12,9 @@
 # MiB) defaults to 16384 — fixed for the VM's life: the balloon is never
 # inflated, it only reports free pages back to the host (see "Memory
 # management" in CLAUDE.md). The 6th (disk, in GiB) defaults to 256. The
-# 7th (vCPUs) defaults to 8 — fixed for the VM's life, same as RAM.
+# 7th (vCPUs) defaults to 8 — fixed for the VM's life, same as RAM. The 8th
+# (an absolute path) is the folder for the qcow2, the one big file; default:
+# this folder. The seed image and console password always stay here.
 set -euo pipefail
 # readlink -f: resolve symlinks so $PWD below is the real folder. Invoked via a
 # symlink, bash keeps the logical path and virt-install would record that path
@@ -22,6 +24,7 @@ cd "$(dirname "$(readlink -f "$0")")"
 V()    { virsh --connect qemu:///system "$@"; }
 err()  { echo "ERROR: $*" >&2; exit 1; }
 info() { echo; echo "==> $*"; }
+. ./vm-lib.sh
 
 BASE_IMG=noble-server-cloudimg-amd64.img
 MY_KEY_FILE=$HOME/.ssh/id_ed25519.pub
@@ -48,6 +51,7 @@ fi
 MEM=${5:-16384}
 DISK=${6:-256}
 VCPUS=${7:-8}
+DISK_DIR=${8:-$PWD}
 
 [[ $NAME   =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || err "VM name: lowercase letters/digits/hyphens only"
 [[ $MEM    =~ ^[0-9]+$ ]] && [ "$MEM" -ge 512 ] || err "RAM (MiB): must be a positive integer >= 512"
@@ -58,14 +62,16 @@ VCPUS=${7:-8}
 [[ $FRIEND_KEY =~ ^(ssh-ed25519|ssh-rsa|ecdsa-|sk-ssh|sk-ecdsa) ]] \
   || err "that doesn't look like an SSH public key"
 V dominfo "$NAME" >/dev/null 2>&1 && err "a VM named '$NAME' already exists"
-for f in "$NAME.qcow2" "$NAME-seed.img" "$NAME-console-password.txt"; do
+for f in "$NAME-seed.img" "$NAME-console-password.txt"; do
   [ -e "$f" ] && err "$f already exists — clean up first (see 'Destroying a VM')"
 done
+check_disk_dir "$DISK_DIR" "$NAME"    # sets DISK_DIR to the real path
+QCOW2=$DISK_DIR/$NAME.qcow2
 
 # ---- disk + cloud-init seed ------------------------------------------------
-info "Creating disk (${DISK} GB, thin)"
-cp "$BASE_IMG" "$NAME.qcow2"
-qemu-img resize "$NAME.qcow2" "${DISK}G" >/dev/null
+info "Creating disk (${DISK} GB, thin) in $DISK_DIR"
+cp "$BASE_IMG" "$QCOW2"
+qemu-img resize "$QCOW2" "${DISK}G" >/dev/null
 
 PASS=$(openssl rand -base64 9)
 (umask 077; echo "$PASS" > "$NAME-console-password.txt")
@@ -132,7 +138,7 @@ virt-install --connect qemu:///system \
   --memory "$MEM" \
   --memballoon model=virtio,freePageReporting=on,stats.period=10 \
   --vcpus "$VCPUS" \
-  --disk "path=$PWD/$NAME.qcow2,format=qcow2,bus=virtio" \
+  --disk "path=$QCOW2,format=qcow2,bus=virtio" \
   --disk "path=$PWD/$NAME-seed.img,format=raw,bus=virtio" \
   --import \
   --os-variant ubuntu24.04 \
@@ -202,6 +208,7 @@ fi
 info "Done: $NAME"
 cat <<EOF
     login:            ssh $FRIEND@$IP   (your key works until handoff)
+    disk:             $QCOW2
     console password: $NAME-console-password.txt
     console:          virsh --connect qemu:///system console $NAME
     autostart:        virsh --connect qemu:///system autostart $NAME   # if wanted

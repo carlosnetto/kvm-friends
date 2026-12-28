@@ -4,6 +4,8 @@
 *.img
 # VM disks
 *.qcow2
+# Unfinished copy left by a killed move-disk.sh
+*.qcow2.partial.*
 # Console passwords
 *-console-password.txt
 # Transient cloud-init inputs (hold keys/password)

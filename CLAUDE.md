@@ -15,7 +15,12 @@ this file.
 
 ## Ground rules
 
-- Everything (disks, seeds, base images) lives in this folder.
+- Everything lives in this folder, with one exception: a VM's `.qcow2`, its
+  one big file, may live in another folder of the same host (another disk).
+  Seeds, console passwords, XML dumps and the base image always stay here.
+  The domain XML is the only record of where a disk is, so scripts must ask
+  libvirt (`vm_qcow2` in `vm-lib.sh`), never assume `$PWD/<name>.qcow2`. See
+  "A VM's disk in another folder" below.
 - Domain XML records **absolute** disk paths. If the folder ever moves,
   the domains must be repointed or they fail to start — see "Moving the
   folder to another disk" below. Do not paper over a move with a symlink
@@ -170,9 +175,10 @@ What `isolate-guest.xml` does:
 ## Recipe
 
 Automated: `./create-vm.sh [name] [login] ['ssh-... key'] [tskey] [mem-mib]
-[disk-gib] [vcpus]` runs everything in this section plus the after-boot
+[disk-gib] [vcpus] [disk-folder]` runs everything in this section plus the after-boot
 checks and Tailscale install (prompts for missing name/login/key; RAM
-defaults to 16384 MiB, disk to 256 GiB, vCPUs to 8; if the base image is
+defaults to 16384 MiB, disk to 256 GiB, vCPUs to 8, disk folder to this
+one; if the base image is
 missing it runs `setup-host.sh` first to fetch it rather than erroring
 out). The manual steps below remain the reference.
 
@@ -610,7 +616,8 @@ non-pty SSH command. Only the "up" step is manual:
 single-key create (`n`), start (`s`), graceful shutdown (`h`), force off
 (`f`, confirmed), serial console (`c`), edit (`e`, shut-off VMs only — see
 "Editing a VM's CPU, RAM and balloon" above), move to another host (`m`,
-see "Moving a VM to another host" below) and destroy (`d`, retype the
+see "Moving a VM to another host" below), move its disk to another folder
+(`k`, see "A VM's disk in another folder" below) and destroy (`d`, retype the
 name). It is a Textual app run through uv: the PEP 723 metadata block at
 the top of the script declares `requires-python` and `textual`, and
 `uv run` builds a cached environment on first use, so there is nothing to
@@ -632,13 +639,16 @@ VM has an IP before shutting it down, or the VM will look stuck.
 ## Destroying a VM (only when Carlos explicitly asks)
 
 Automated: `./destroy-vm.sh <name>` (retype the name to confirm, or
-`--yes`). Overview of all VMs: `./list-vm.sh`, or `./vm-tui.py` for the
+`--yes`). It deletes the qcow2 wherever it is, but only a file the domain
+itself lists and that is called `<name>.qcow2`; a file of that name here
+that the domain does not use (an old copy) is left and mentioned. Overview of all VMs: `./list-vm.sh`, or `./vm-tui.py` for the
 interactive view. Manual equivalent:
 
 ```bash
+virsh --connect qemu:///system domblklist ${NAME}   # note where the qcow2 is
 virsh --connect qemu:///system destroy ${NAME}      # if running
 virsh --connect qemu:///system undefine ${NAME}
-rm ./${NAME}.qcow2 ./${NAME}-seed.img ./${NAME}-console-password.txt
+rm <disk path> ./${NAME}-seed.img ./${NAME}-console-password.txt
 ssh-keygen -R <vm-ip>   # clear stale host key so a reused IP doesn't warn
 ```
 
@@ -670,6 +680,36 @@ Lubuntu 24.04, and a rented ReliableSite dedicated server has too. Notes
 for that provider (its v2 REST API, its quirks, an outage runbook) live in
 `reliablesite/README.md`, with a read-only status script alongside
 (`reliablesite/rs_status.py`); not in use right now, but still valid.
+
+## A VM's disk in another folder
+
+For a host with a second disk. At creation: the **Disk folder** field of the
+create form, or the 8th argument of `create-vm.sh`. Later: `k` in
+`./vm-tui.py`, or `./move-disk.sh <name> <folder> [--delete-old]` (give this
+folder to bring the disk back). Only the qcow2 moves.
+
+- **The folder** must be an absolute path to an existing folder you can write
+  to, holding no file of that name; only plain characters, since the path
+  goes into XML and option lists. Its symlink-free path is what gets
+  recorded.
+- **libvirt-qemu's access** is what `setup-host.sh` gives this folder: `rwx`
+  on it, `x` on every parent. The scripts add the ACLs they can; where that
+  needs root they stop before creating anything and print the `sudo setfacl`
+  line. A filesystem without ACLs (exFAT, some network mounts) won't do.
+- **Moving** needs the VM shut off: no managed save, snapshots or backing
+  file. Same filesystem: a rename. Another one: sparse copy to
+  `<name>.qcow2.partial.*`, fsync, `cmp` against the original, rename. Then
+  the domain is redefined with that one `<source file=...>` changed and
+  checked with `domblklist`. A failure or Ctrl-C at any point leaves the VM
+  defined on the old file; so does a VM started during the copy (its file's
+  timestamps give it away). Only a `kill -9` or a power cut in the instant
+  between the rename and the define of a same-filesystem move can leave them
+  apart: `mv` the file back.
+- **The old file** is kept by default. It is a full copy with the same
+  Tailscale key: delete it once the VM has booted from the new place, never
+  attach it to a second VM.
+- The mount must be in `/etc/fstab`. "Moving the folder to another disk"
+  below rewrites only paths inside this folder, so it leaves these alone.
 
 ## Moving the folder to another disk
 
@@ -722,9 +762,10 @@ leaves nothing registered on the far side.
 The disk set it moves comes from the domain's own block list (`virsh
 domblklist`), not an assumed qcow2+seed pair, so it also works for a VM
 outside the create-vm.sh cloud-init recipe — e.g. a hand-built guest with a
-different disk layout (no seed, an empty cdrom slot). Every disk the domain
-actually uses must still live directly in this folder, per "Ground rules"
-above; one that doesn't is refused rather than silently skipped.
+different disk layout (no seed, an empty cdrom slot). A disk may live in any
+folder here; over there every file lands in the kvm-friends folder, and each
+path in the XML is rewritten to it. Two disks with the same file name are
+refused, since they would overwrite each other.
 
 **The VM keeps its Tailscale identity**, so once booted on the far side it
 answers on the same 100.x address and the friend notices nothing but the
@@ -1272,6 +1313,14 @@ its files aside as a cold backup rather than leaving them startable.
 - 2026-10-13: vCPU menu in `vm-tui.py` (create and edit forms share
   `VCPU_OPTIONS`) now offers every even count from 8 to 20 (8, 10, ... 20)
   above the existing 1 and 4, instead of 8/12/16 only. Still defaults to 8.
+- 2026-12-28: a VM's qcow2 can live in another folder (create form, 8th
+  argument of `create-vm.sh`), and `move-disk.sh` + `k` move an existing one.
+  Everything that assumed `$PWD/<name>.qcow2` now asks the domain through
+  `vm-lib.sh`; `move-vm.sh` no longer refuses a disk outside this folder.
+  Tested against stubbed `virsh` and stand-ins for the GNU tools, with
+  real qcow2 files: each step failing in turn, Ctrl-C, and a VM started
+  mid-copy all left the VM on its old, unchanged file. **Not yet exercised
+  on a real libvirt host.**
 
 ## Private DERP relay (optional)
 

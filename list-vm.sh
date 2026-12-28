@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 V() { virsh --connect qemu:///system "$@"; }
+. ./vm-lib.sh
 
 printf '%-14s %-10s %-16s %5s %-12s %s\n' NAME STATE IP VCPU "RAM(cur/max)" DISK-USED
 V list --all --name | while read -r name; do
@@ -18,7 +19,8 @@ V list --all --name | while read -r name; do
     ip=${ip:--}
   fi
   disk=-
-  [ -f "$name.qcow2" ] && disk=$(du -h "$name.qcow2" | cut -f1)
+  qcow2=$(vm_qcow2 "$name")
+  [ -f "$qcow2" ] && disk=$(du -h "$qcow2" | cut -f1)
   printf '%-14s %-10s %-16s %5s %-12s %s\n' \
     "$name" "$state" "$ip" "$vcpu" "${cur}G/${max}G" "$disk"
 done

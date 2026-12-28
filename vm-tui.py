@@ -1,14 +1,14 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = "==3.13.*"
-# dependencies = ["textual>=1.0"]
+# dependencies = ["textual>=3.1"]
 # ///
 """vm-tui.py — interactive console for the friend VMs.
 
 Lists every VM with its state, IP, CPUs, RAM, disk usage and balloon mode,
 starts and stops them, resizes a shut-off VM's CPU and RAM and switches its
-free-page reporting on or off, and moves a VM to another host — so you never
-have to remember a virsh incantation.
+free-page reporting on or off, moves a VM's disk to another folder, and moves
+a VM to another host — so you never have to remember a virsh incantation.
 
     ./vm-tui.py
 
@@ -27,7 +27,7 @@ from collections.abc import Callable
 
 from textual import work
 from textual.app import App, ComposeResult
-from textual.containers import Grid, Horizontal, Vertical
+from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Select
 
@@ -36,6 +36,8 @@ MEM_OPTIONS = [("512 MB", 512), ("1 GB", 1024), ("2 GB", 2048), ("4 GB", 4096),
                   (f"{gb} GB", gb * 1024) for gb in range(24, 33)]
 DISK_OPTIONS = [("128 GB", 128), ("256 GB", 256), ("512 GB", 512), ("1 TB", 1024)]
 VCPU_OPTIONS = [("1", 1), ("4", 4)] + [(str(n), n) for n in range(8, 21, 2)]
+OLD_DISK_OPTIONS = [("keep it (safer) — delete it by hand later", False),
+                    ("delete it once the copy is verified", True)]
 RETIRE_OPTIONS = [("leave this VM defined here (safer)", False),
                   ("undefine it here — keeps the disk as a backup", True)]
 # The balloon is never inflated either way — "on" only lets the guest hand
@@ -93,19 +95,23 @@ def options_with(options: list[tuple[str, int]], value: int,
     return sorted(options + [(label(value), value)], key=lambda o: o[1])
 
 
-def balloon_on(name: str) -> bool | None:
-    """Is this domain's balloon reporting free pages back to the host?
-
-    Read from the INACTIVE XML deliberately: that is what the next boot will
-    use, and it is the only thing this TUI can change — the device cannot be
-    swapped on a running domain."""
+def domain_xml(name: str) -> ET.Element | None:
+    """The domain's INACTIVE XML, deliberately: that is what the next boot will
+    use, and it is the only thing this TUI can change."""
     ok, xml = virsh("dumpxml", "--inactive", name)
     if not ok:
         return None
     try:
-        dev = ET.fromstring(xml).find("./devices/memballoon")
+        return ET.fromstring(xml)
     except ET.ParseError:
         return None
+
+
+def balloon_on(root: ET.Element | None) -> bool | None:
+    """Is this domain's balloon reporting free pages back to the host?"""
+    if root is None:
+        return None
+    dev = root.find("./devices/memballoon")
     if dev is None:
         return False
     return dev.get("model") != "none" and dev.get("freePageReporting") == "on"
@@ -146,10 +152,21 @@ def set_balloon(name: str, on: bool) -> tuple[bool, str]:
         os.unlink(path)
 
 
-def disk_usage(name: str) -> int | None:
+def qcow2_path(name: str, root: ET.Element | None) -> str | None:
+    """Where the domain says its <name>.qcow2 is — any folder of this host."""
+    if root is None:
+        return None
+    for src in root.findall("./devices/disk/source"):
+        path = src.get("file", "")
+        if os.path.basename(path) == f"{name}.qcow2":
+            return path
+    return None
+
+
+def disk_usage(path: str | None) -> int | None:
     """Actual thin-provisioned size on disk, not the 256 G virtual size."""
     try:
-        return os.stat(os.path.join(HERE, f"{name}.qcow2")).st_blocks * 512
+        return os.stat(path).st_blocks * 512 if path else None
     except OSError:
         return None
 
@@ -162,9 +179,11 @@ def fetch_vms() -> tuple[list[dict] | None, str | None]:
     for name in (line.strip() for line in out.splitlines()):
         if not name:
             continue
+        root = domain_xml(name)
+        path = qcow2_path(name, root)
         vm = {"name": name, "state": "?", "ip": "-", "vcpu": "-",
-              "cur": None, "max": None, "disk": disk_usage(name),
-              "balloon": balloon_on(name)}
+              "cur": None, "max": None, "path": path, "disk": disk_usage(path),
+              "balloon": balloon_on(root)}
         ok, info = virsh("dominfo", name)
         if ok:
             for line in info.splitlines():
@@ -226,15 +245,17 @@ class CreateVM(ModalScreen[dict | None]):
     CSS = """
     CreateVM { align: center middle; }
     #box {
-        padding: 1 2; width: 74; height: auto; border: thick $accent;
-        background: $surface;
+        padding: 1 2; width: 74; height: auto; max-height: 100%;
+        border: thick $accent; background: $surface;
     }
     #box > Label { margin-top: 1; }
+    #sizes { margin-top: 1; height: auto; }
+    #sizes > Vertical { width: 1fr; height: auto; }
     #buttons { margin-top: 1; height: 3; align: right middle; }
     """
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="box"):
+        with VerticalScroll(id="box"):
             yield Label("[b]Create new VM[/]")
             yield Label("VM name / hostname (e.g. vm-joao)")
             yield Input(placeholder="vm-joao", id="name")
@@ -244,12 +265,18 @@ class CreateVM(ModalScreen[dict | None]):
             yield Input(placeholder="ssh-ed25519 AAAA... friend", id="key")
             yield Label("Tailscale pre-auth key (optional — leave blank to skip)")
             yield Input(placeholder="tskey-...", id="tskey")
-            yield Label("RAM (fixed, balloon never inflated)")
-            yield Select(MEM_OPTIONS, value=16384, id="mem", allow_blank=False)
-            yield Label("vCPUs (fixed)")
-            yield Select(VCPU_OPTIONS, value=8, id="vcpus", allow_blank=False)
-            yield Label("Disk")
-            yield Select(DISK_OPTIONS, value=256, id="disk", allow_blank=False)
+            with Horizontal(id="sizes"):
+                with Vertical():
+                    yield Label("RAM (fixed)")
+                    yield Select(MEM_OPTIONS, value=16384, id="mem", allow_blank=False)
+                with Vertical():
+                    yield Label("vCPUs (fixed)")
+                    yield Select(VCPU_OPTIONS, value=8, id="vcpus", allow_blank=False)
+                with Vertical():
+                    yield Label("Disk size")
+                    yield Select(DISK_OPTIONS, value=256, id="disk", allow_blank=False)
+            yield Label("Disk folder (for the .qcow2 — the small files stay here)")
+            yield Input(value=HERE, id="folder")
             with Horizontal(id="buttons"):
                 yield Button("Create", variant="success", id="create")
                 yield Button("Cancel", variant="primary", id="cancel")
@@ -269,8 +296,14 @@ class CreateVM(ModalScreen[dict | None]):
             self.app.notify("VM name, login, and SSH key are required",
                              severity="error", timeout=6)
             return
+        folder = self.query_one("#folder", Input).value.strip() or HERE
+        if not folder.startswith("/"):
+            self.app.notify("disk folder must be an absolute path",
+                             severity="error", timeout=6)
+            return
         self.dismiss({"name": name, "login": login, "key": key,
-                      "tskey": tskey, "mem": mem, "vcpus": vcpus, "disk": disk})
+                      "tskey": tskey, "mem": mem, "vcpus": vcpus, "disk": disk,
+                      "folder": folder})
 
 
 class EditVM(ModalScreen[dict | None]):
@@ -385,6 +418,50 @@ class MoveVM(ModalScreen[dict | None]):
                       "retire": self.query_one("#retire", Select).value})
 
 
+class MoveDisk(ModalScreen[dict | None]):
+    """Collects a folder of THIS host for move-disk.sh. Only the qcow2 moves."""
+
+    CSS = """
+    MoveDisk { align: center middle; }
+    #box {
+        padding: 1 2; width: 78; height: auto; border: thick $accent;
+        background: $surface;
+    }
+    #box > Label { margin-top: 1; }
+    #buttons { margin-top: 1; height: 3; align: right middle; }
+    """
+
+    def __init__(self, name: str, path: str, disk: str) -> None:
+        super().__init__()
+        self.vm_name = name
+        self.path = path
+        self.disk = disk
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Label(f"[b]Move {self.vm_name}'s disk to another folder[/]")
+            yield Label(f"Now: {self.path} ({self.disk} used)", markup=False)
+            yield Label("New folder on this host (absolute path)")
+            yield Input(placeholder="/mnt/disk2/vms", id="folder")
+            yield Label("The old file, if the new folder is on another filesystem")
+            yield Select(OLD_DISK_OPTIONS, value=False, id="old", allow_blank=False)
+            with Horizontal(id="buttons"):
+                yield Button("Move disk", variant="success", id="move")
+                yield Button("Cancel", variant="primary", id="cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id != "move":
+            self.dismiss(None)
+            return
+        folder = self.query_one("#folder", Input).value.strip()
+        if not folder.startswith("/"):
+            self.app.notify("the new folder must be an absolute path",
+                             severity="error", timeout=6)
+            return
+        self.dismiss({"name": self.vm_name, "folder": folder,
+                      "delete_old": self.query_one("#old", Select).value})
+
+
 class ConfirmDestroy(ModalScreen[bool]):
     """Irreversible: deletes the domain, disk, seed and console password."""
 
@@ -398,9 +475,10 @@ class ConfirmDestroy(ModalScreen[bool]):
     #buttons { margin-top: 1; height: 3; align: right middle; }
     """
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, path: str | None) -> None:
         super().__init__()
         self.vm_name = name
+        self.path = path
 
     def compose(self) -> ComposeResult:
         with Vertical(id="box"):
@@ -408,6 +486,8 @@ class ConfirmDestroy(ModalScreen[bool]):
                 f"Destroy {self.vm_name}?\n\n"
                 "This deletes the domain, disk, seed and console password.\n"
                 "This cannot be undone. Type the name to confirm:")
+            yield Label(f"Disk: {self.path or 'none that will be deleted'}",
+                        id="path", markup=False)
             yield Input(placeholder=self.vm_name, id="confirm")
             with Horizontal(id="buttons"):
                 yield Button("Destroy", variant="error", id="yes")
@@ -439,6 +519,7 @@ class VMApp(App):
         ("n", "create_vm", "New"),
         ("e", "edit_vm", "Edit"),
         ("m", "move_vm", "Move"),
+        ("k", "move_disk", "Move disk"),
         ("d", "destroy_vm", "Destroy"),
         ("r", "refresh", "Refresh"),
         ("q", "quit", "Quit"),
@@ -447,6 +528,7 @@ class VMApp(App):
     def __init__(self) -> None:
         super().__init__()
         self.vms: list[dict] = []
+        self.moving_disk: set[str] = set()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -510,6 +592,9 @@ class VMApp(App):
             return
         if vm["state"] == "running":
             self.notify(f"{vm['name']} is already running")
+        elif vm["name"] in self.moving_disk:
+            self.notify(f"{vm['name']}'s disk is being moved — wait for it",
+                        severity="warning", timeout=8)
         else:
             self.run_virsh("start", vm["name"])
 
@@ -553,35 +638,23 @@ class VMApp(App):
 
     @work(thread=True, group="create")
     def run_create(self, name: str, login: str, key: str, tskey: str,
-                   mem: int, vcpus: int, disk: int) -> None:
+                   mem: int, vcpus: int, disk: int, folder: str) -> None:
         script = os.path.join(HERE, "create-vm.sh")
         self.call_from_thread(
             self.notify, f"Creating {name} — this takes a few minutes "
             "(boot, SSH, isolation check, Tailscale)...", timeout=8)
-        try:
-            proc = subprocess.Popen(
-                [script, name, login, key, tskey, str(mem), str(disk), str(vcpus)],
-                cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1)
-        except FileNotFoundError:
-            self.call_from_thread(self.notify, "create-vm.sh not found",
-                                   severity="error", timeout=10)
+        rc, tail = self.stream(
+            [script, name, login, key, tskey, str(mem), str(disk), str(vcpus),
+             folder], timeout=6)
+        if rc is None:
             return
-        tail: list[str] = []
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            line = line.rstrip("\n")
-            tail.append(line)
-            if line.startswith("==>"):
-                self.call_from_thread(self.notify, line[4:], timeout=6)
-        proc.wait()
-        if proc.returncode == 0:
+        if rc == 0:
             self.call_from_thread(self.notify, f"{name} created",
                                    severity="information", timeout=10)
         else:
             self.call_from_thread(
-                self.notify, f"create-vm.sh failed for {name}:\n" +
-                "\n".join(tail[-6:]), severity="error", timeout=20)
+                self.notify, f"create-vm.sh failed for {name}:\n{tail}",
+                severity="error", timeout=20, markup=False)
         self.refresh_vms()
 
     def action_edit_vm(self) -> None:
@@ -659,6 +732,27 @@ class VMApp(App):
             severity="information", timeout=8)
         self.refresh_vms()
 
+    def stream(self, args: list[str], timeout: int) -> tuple[int | None, str]:
+        """Run one of the scripts, showing its ==> lines as they come. Returns
+        (exit code, last lines); the code is None if the script is not there."""
+        try:
+            proc = subprocess.Popen(args, cwd=HERE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, bufsize=1)
+        except FileNotFoundError:
+            self.call_from_thread(
+                self.notify, f"{os.path.basename(args[0])} not found",
+                severity="error", timeout=10)
+            return None, ""
+        tail: list[str] = []
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            tail.append(line)
+            if line.startswith("==>"):
+                self.call_from_thread(self.notify, line[4:], timeout=timeout,
+                                      markup=False)
+        return proc.wait(), "\n".join(tail[-6:])
+
     def action_move_vm(self) -> None:
         vm = self.selected
         if not vm:
@@ -678,22 +772,10 @@ class VMApp(App):
         self.call_from_thread(
             self.notify, f"Moving {name} to {dest} — shutdown, copy and "
             "define. This can take a long while for a big disk.", timeout=10)
-        try:
-            proc = subprocess.Popen(args, cwd=HERE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, bufsize=1)
-        except FileNotFoundError:
-            self.call_from_thread(self.notify, "move-vm.sh not found",
-                                   severity="error", timeout=10)
+        rc, tail = self.stream(args, timeout=8)
+        if rc is None:
             return
-        tail: list[str] = []
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            line = line.rstrip("\n")
-            tail.append(line)
-            if line.startswith("==>"):
-                self.call_from_thread(self.notify, line[4:], timeout=8)
-        proc.wait()
-        if proc.returncode == 0:
+        if rc == 0:
             self.call_from_thread(
                 self.notify,
                 f"{name} moved to {dest.split(':')[0]}. It is shut off there — "
@@ -702,8 +784,49 @@ class VMApp(App):
                 severity="information", timeout=20)
         else:
             self.call_from_thread(
-                self.notify, f"move failed for {name}:\n" + "\n".join(tail[-6:]),
-                severity="error", timeout=25)
+                self.notify, f"move failed for {name}:\n{tail}",
+                severity="error", timeout=25, markup=False)
+        self.refresh_vms()
+
+    def action_move_disk(self) -> None:
+        vm = self.selected
+        if not vm:
+            return
+        if vm["state"] != "shut off":
+            self.notify(f"{vm['name']} must be shut off to move its disk "
+                        "— press 'h' for a clean shutdown first",
+                        severity="warning", timeout=8)
+            return
+        if not vm["path"]:
+            self.notify(f"{vm['name']} has no disk named {vm['name']}.qcow2",
+                        severity="error", timeout=8)
+            return
+
+        def done(result: dict | None) -> None:
+            if result:
+                self.run_move_disk(**result)
+
+        self.push_screen(
+            MoveDisk(vm["name"], vm["path"], human(vm["disk"])), done)
+
+    @work(thread=True, group="move")
+    def run_move_disk(self, name: str, folder: str, delete_old: bool) -> None:
+        script = os.path.join(HERE, "move-disk.sh")
+        args = [script, name, folder] + (["--delete-old"] if delete_old else [])
+        self.moving_disk.add(name)
+        try:
+            rc, tail = self.stream(args, timeout=8)
+        finally:
+            self.moving_disk.discard(name)
+        if rc is None:
+            return
+        # The script's last lines say where the old file is, or that nothing
+        # changed — show them as they are.
+        self.call_from_thread(
+            self.notify,
+            tail.strip() if rc == 0 else f"disk move failed for {name}:\n{tail}",
+            severity="information" if rc == 0 else "error",
+            timeout=25, markup=False)
         self.refresh_vms()
 
     def action_destroy_vm(self) -> None:
@@ -715,7 +838,7 @@ class VMApp(App):
             if confirmed:
                 self.run_destroy(vm["name"])
 
-        self.push_screen(ConfirmDestroy(vm["name"]), done)
+        self.push_screen(ConfirmDestroy(vm["name"], vm["path"]), done)
 
     @work(thread=True, group="action")
     def run_destroy(self, name: str) -> None:
