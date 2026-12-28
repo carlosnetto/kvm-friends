@@ -51,9 +51,9 @@ Versioned (in git):
 | File | Purpose |
 |---|---|
 | `setup-host.sh` | One-time host setup: installs the KVM/libvirt stack (apt) plus uv/Python 3.13 (brew), assuming a virgin machine. Idempotent. |
-| `create-vm.sh` | Creates a VM end to end: prompts for name/login/key (optional Tailscale pre-auth key, RAM, disk size, vCPUs, disk folder), builds and boots it, runs the isolation check, sets up Tailscale. |
+| `create-vm.sh` | Creates a VM end to end: prompts for name/login/key (optional Tailscale pre-auth key, RAM, disk size, vCPUs, disk folder, network access), builds and boots it, runs the isolation check, sets up Tailscale. |
 | `vm-tui.py` | **Interactive console — start this if you don't want to remember commands.** Lists every VM; creates (`n`), starts/stops, edits a shut-off VM's CPU, RAM and balloon (`e`), moves its disk to another folder (`k`), moves it to another host (`m`) and destroys (`d`) them with single keys. Run `./vm-tui.py`; uv builds its environment on first run. |
-| `list-vm.sh` | One-line overview per VM: state, IP, vCPUs, RAM current/max, disk used. Same data as `vm-tui.py`, for scripts and pipes. |
+| `list-vm.sh` | One-line overview per VM: state, IP, vCPUs, RAM current/max, disk used, network access. Same data as `vm-tui.py`, for scripts and pipes. |
 | `destroy-vm.sh` | Destroys a VM and all its files (asks you to retype the name; `--yes` to skip). |
 | `move-disk.sh` | Moves a shut-off VM's `.qcow2` to another folder of this host, e.g. a second disk: verified copy (or a rename on the same filesystem), then the domain is redefined. Keeps the old file unless given `--delete-old`; on any failure the VM stays on it. |
 | `vm-lib.sh` | Helpers the VM scripts share (where a VM's disk really is, access for libvirt to a disk folder). Not run directly. |
@@ -61,7 +61,8 @@ Versioned (in git):
 | `harden-host.sh` | Optional host hardening: key-only SSH, ufw default-deny inbound with SSH on Tailscale (when the host runs it) plus everything from the host's own LAN when that LAN is private (a colo box on a public subnet stays Tailscale-only, with the provider's out-of-band console as the fallback). Guests are isolated by `isolate-guest`, not by this. Refuses to run unless the current session is over Tailscale or the private LAN. Idempotent. |
 | `setup-network.sh` | Network isolation setup: defines the nwfilter and replaces the default network. Computes this host's own subnet fresh each run. `--derp <ip>` lets guests reach one private Tailscale DERP relay (tcp/443, udp/3478) and nothing else on the LAN; remembered per host, `--no-derp` removes it. With VMs running it updates only the filter, live. |
 | `setup-derper.sh` | Optional: a private Tailscale DERP relay on this host, so isolated guests on different hosts relay over the LAN instead of a public relay. systemd service with a tailnet TLS cert (renewed monthly), `--verify-clients`, and ufw opened to `--allow` networks only (default: this host's LAN and its guests). Guests reach it via `setup-network.sh --derp <ip>`. Only useful once the relay is reachable by EVERY peer (router forward + public address in the derpMap): a LAN-only relay strands its guests for peers off the LAN — see CLAUDE.md, "Private DERP relay". |
-| `isolate-guest.xml` | libvirt nwfilter applied to every VM's NIC: internet-only egress, no access to the host's local network segment, the host itself, or other VMs. |
+| `isolate-guest.xml` | libvirt nwfilter applied to every VM's NIC on the NAT network: internet-only egress, no access to the host's local network segment, the host itself, or other VMs. |
+| `isolate-guest-host.xml` | The same filter plus one exception, the host itself, for VMs created with host access. |
 | `default-net.xml` | The libvirt NAT network with host DNS disabled — VMs get public DNS (1.1.1.1 / 9.9.9.9) via DHCP. |
 | `CLAUDE.md` | The operational recipe: host bootstrap, VM creation, memory/CPU policy, handoff, teardown, moves. |
 | `HELMCHARTS.md` | Guest-side companion for k3s VMs running Java: memory limits, heap sizing and JVM flags in Helm values. |
@@ -84,10 +85,42 @@ Local only (gitignored):
    public keys: the friend's and Carlos's (Carlos's is temporary, for setup).
 3. `virt-install` with `--import`, `--graphics none`, serial console only,
    NAT network. The VM boots ready in under a minute — no installer runs.
-4. The VM's network is **internet-only**: a packet filter on its virtual NIC
+4. The VM's network is **internet-only** (unless you chose otherwise, see
+   "Network access" below): a packet filter on its virtual NIC
    blocks all access to the host machine, its local network segment and
    the other VMs. You reach the VM over
    Tailscale; the VM reaches only the outside world.
+
+## Network access
+
+Chosen when the VM is created (the form's **Network access** field, or
+`create-vm.sh ... --network <value>`):
+
+| Choice | `--network` | The VM can talk to |
+|---|---|---|
+| isolated (default) | `isolated` | The internet only. |
+| host only | `host` | Also this host, both ways, at the host's address on the VM network (`192.168.122.1`). |
+| LAN only | `lan` | Also the host's local network, as one more machine on it: a second network card with an address from the LAN's own DHCP. Not this host. |
+| host and LAN | `host+lan` | Both. |
+
+**LAN access gives whoever has the VM the same reach as a machine plugged
+into that network. It is for your own VMs, not for a friend's.** No packet
+filter applies to that card, so the VM sees the whole LAN, other VM hosts
+on it included, and the LAN sees the VM.
+
+- LAN access needs a **wired** host; on Wi-Fi it is refused. Some data
+  centres block a second MAC address on a port: the VM then boots normally
+  and just gets no LAN address.
+- A VM and its own host cannot talk over the LAN card (a limit of macvtap,
+  the driver behind it). Choose "host and LAN" if you need both.
+- On a host running ufw (`harden-host.sh`), host access also needs one
+  firewall rule; `create-vm.sh` prints it.
+- The IP shown for a VM is its address on the VM network. The LAN address is
+  printed at creation; later, ask the VM: `ip -4 addr`.
+- An existing VM's access cannot be changed from here yet.
+
+A host set up before this existed needs `./setup-network.sh` once more for
+host access; with VMs running it only updates the filters.
 
 ## What I need from you (the friend) in advance
 
@@ -155,7 +188,7 @@ cd "$KVM_FRIENDS"
 
 | Key | Does |
 |---|---|
-| `n` | Create a new VM (form: name, login, SSH key, optional Tailscale key, RAM, vCPUs, disk size, disk folder). |
+| `n` | Create a new VM (form: name, login, SSH key, optional Tailscale key, RAM, vCPUs, disk size, disk folder, network access). |
 | `s` | Start the selected VM (this is how you wake a dormant one). |
 | `h` | Graceful shutdown — asks the guest to power off cleanly. |
 | `f` | Force off. Like pulling the plug; asks for confirmation first. |

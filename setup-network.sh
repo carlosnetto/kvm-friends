@@ -9,6 +9,7 @@ cd "$(dirname "$(readlink -f "$0")")"
 V()    { virsh --connect qemu:///system "$@"; }
 err()  { echo "ERROR: $*" >&2; exit 1; }
 info() { echo; echo "==> $*"; }
+. ./vm-lib.sh
 
 usage() {
   cat <<USAGE
@@ -69,19 +70,35 @@ sed -e "s|@HOST_LAN_RULE@|<rule action='drop' direction='out' priority='506'><al
     -e "s|@DERP_RULES@|$DERP_RULES|" \
   isolate-guest.xml > "$TMP"
 
-info "Defining nwfilter 'isolate-guest'"
 # libvirt updates an existing filter only when the definition carries its
 # <uuid>. Reusing that uuid updates it IN PLACE, and libvirt re-applies it to
 # every running guest — so the filter can change without stopping VMs. (The
 # template carries no uuid, to stay portable across hosts.)
-UUID=$(V nwfilter-dumpxml isolate-guest 2>/dev/null | sed -n 's|.*<uuid>\(.*\)</uuid>.*|\1|p' | head -1)
-if [ -n "$UUID" ]; then
-  sed -i "s|<filter name='isolate-guest' chain='root'>|<filter name='isolate-guest' chain='root'>\n  <uuid>$UUID</uuid>|" "$TMP"
-fi
-V nwfilter-define "$TMP"
+define_filter() {   # <name>, its XML in $TMP
+  local uuid
+  info "Defining nwfilter '$1'"
+  uuid=$(V nwfilter-dumpxml "$1" 2>/dev/null | sed -n 's|.*<uuid>\(.*\)</uuid>.*|\1|p' | head -1) \
+    || uuid=   # not defined yet: the first run on this host
+  if [ -n "$uuid" ]; then
+    sed -i "s|<filter name='$1' chain='root'>|<filter name='$1' chain='root'>\n  <uuid>$uuid</uuid>|" "$TMP"
+  fi
+  V nwfilter-define "$TMP"
+}
+define_filter isolate-guest
+
+# The same filter plus the host's own address on the libvirt network, for VMs
+# created with host access. Defined on every host; no VM uses it unless asked.
+define_host_filter() {
+  local gw
+  gw=$(host_gw)
+  [ -n "$gw" ] || err "couldn't read the host's address from the 'default' network"
+  sed "s|@HOST_GW@|$gw|" isolate-guest-host.xml > "$TMP"
+  define_filter isolate-guest-host
+}
 
 if [ -n "$RUNNING" ]; then
-  info "VMs running ($(echo $RUNNING)): filter updated live; the default network is left as is"
+  define_host_filter
+  info "VMs running ($(echo $RUNNING)): filters updated live; the default network is left as is"
   echo "    (to replace the network definition too, shut every VM down and re-run)"
   exit 0
 fi
@@ -92,5 +109,6 @@ V net-undefine default >/dev/null 2>&1 || true
 V net-define default-net.xml
 V net-autostart default
 V net-start default
+define_host_filter
 
 info "Done. Verify with the isolation check in CLAUDE.md after creating a VM."

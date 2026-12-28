@@ -77,3 +77,36 @@ check_disk_dir() {
        and changing that needs root. Run this, then try again:$fix
        (\"Operation not supported\" there means the filesystem has no ACLs — use another disk.)"
 }
+
+# ---- network access ----------------------------------------------------------
+# The host's own address on the libvirt network, from the network's XML.
+host_gw() {
+  V net-dumpxml default | sed -nE "s/.*<ip address='([0-9.]+)'.*/\1/p" | awk 'NR == 1'
+}
+
+# The interface a VM's LAN card (macvtap) hangs on: the default route's. Sets
+# LAN_IFACE; refuses one that cannot carry a second MAC address.
+check_lan_iface() {
+  local sys
+  LAN_IFACE=$(ip route show default | awk 'NR == 1 {print $5}')
+  [ -n "$LAN_IFACE" ] || err "LAN access: this host has no default route, so no LAN interface to use"
+  sys=/sys/class/net/$LAN_IFACE
+  [ ! -e "$sys/wireless" ] && [ ! -e "$sys/phy80211" ] \
+    || err "LAN access: this host is on Wi-Fi ($LAN_IFACE), which carries only the host's own
+       MAC address — a VM cannot have a card there. Use a cable, or no LAN access."
+  [ "$(cat "$sys/type" 2>/dev/null)" = 1 ] \
+    || err "LAN access: $LAN_IFACE is not an Ethernet interface (a tunnel?)"
+}
+
+# What a VM can reach besides the internet: isolated, host, LAN, host+LAN —
+# or "other" when a card carries neither of our filters. Same rule as
+# network_access() in vm-tui.py.
+vm_network() {
+  V dumpxml --inactive "$1" | awk '
+    /<interface type=/                          { direct = 0; known = 0; nic = 1 }
+    /<interface type=.direct./                  { direct = 1; lan = 1 }
+    /<filterref filter=.isolate-guest[^-a-z]/   { known = 1 }
+    /<filterref filter=.isolate-guest-host[^-a-z]/ { known = 1; if (!direct) host = 1 }
+    /<\/interface>/                             { if (!direct && !known) other = 1 }
+    END { print other ? "other" : host && lan ? "host+LAN" : host ? "host" : lan ? "LAN" : nic ? "isolated" : "none" }'
+}

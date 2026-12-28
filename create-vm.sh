@@ -2,7 +2,8 @@
 # create-vm.sh — create a friend VM exactly as documented in CLAUDE.md.
 #
 # Usage: ./create-vm.sh [vm-name] [login] ['ssh-ed25519 AAAA... comment'] \
-#                        [tskey] [mem-mib] [disk-gib] [vcpus] [disk-folder]
+#                        [tskey] [mem-mib] [disk-gib] [vcpus] [disk-folder] \
+#                        [--network isolated|host|lan|host+lan]
 # Missing name/login/key are prompted for. The 4th (Tailscale pre-auth key)
 # is optional: without it, Tailscale is only installed over SSH — bringing
 # it up is a manual step for Carlos afterwards (see "Tailscale (manual
@@ -15,6 +16,15 @@
 # 7th (vCPUs) defaults to 8 — fixed for the VM's life, same as RAM. The 8th
 # (an absolute path) is the folder for the qcow2, the one big file; default:
 # this folder. The seed image and console password always stay here.
+#
+# --network (anywhere on the line) — what the VM may talk to besides the
+# internet. Default: isolated, i.e. nothing.
+#   host      the VM and this host, both ways, over the NAT network.
+#   lan       a second card on this host's LAN: the VM is one more machine
+#             there, with an address from the LAN's own DHCP. No filter applies
+#             to that card, so only for your own VMs, never a friend's.
+#   host+lan  both. "lan" alone does not include the host: over a macvtap card
+#             a VM and its own host cannot talk.
 set -euo pipefail
 # readlink -f: resolve symlinks so $PWD below is the real folder. Invoked via a
 # symlink, bash keeps the logical path and virt-install would record that path
@@ -29,6 +39,26 @@ info() { echo; echo "==> $*"; }
 BASE_IMG=noble-server-cloudimg-amd64.img
 MY_KEY_FILE=$HOME/.ssh/id_ed25519.pub
 
+# ---- options ---------------------------------------------------------------
+NETWORK=isolated; ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --network)   [ $# -ge 2 ] || err "--network needs a value"; NETWORK=$2; shift 2 ;;
+    --network=*) NETWORK=${1#*=}; shift ;;
+    *)           ARGS+=("$1"); shift ;;
+  esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+FILTER=isolate-guest; HOST_ACCESS=; LAN_ACCESS=
+case "$NETWORK" in
+  isolated) ;;
+  host)     HOST_ACCESS=1 ;;
+  lan)      LAN_ACCESS=1 ;;
+  host+lan) HOST_ACCESS=1; LAN_ACCESS=1 ;;
+  *) err "--network must be isolated, host, lan or host+lan (got: $NETWORK)" ;;
+esac
+[ -z "$HOST_ACCESS" ] || FILTER=isolate-guest-host
+
 # ---- preconditions --------------------------------------------------------
 if [ ! -f "$BASE_IMG" ]; then
   info "Base image missing — running setup-host.sh to fetch it"
@@ -39,6 +69,10 @@ fi
 V nwfilter-dumpxml isolate-guest >/dev/null 2>&1 \
   || err "nwfilter 'isolate-guest' missing — run the one-time setup in CLAUDE.md"
 V net-info default >/dev/null 2>&1 || err "libvirt network 'default' missing"
+V nwfilter-dumpxml "$FILTER" >/dev/null 2>&1 \
+  || err "nwfilter '$FILTER' missing — run ./setup-network.sh once (with VMs running it only updates the filters)"
+HOST_GW=$(host_gw); [ -n "$HOST_GW" ] || err "couldn't read the host's address from the 'default' network"
+[ -z "$LAN_ACCESS" ] || check_lan_iface
 
 # ---- inputs ----------------------------------------------------------------
 NAME=${1:-};       [ -n "$NAME" ]       || read -rp "VM name / hostname (e.g. vm-joao): " NAME
@@ -123,10 +157,38 @@ runcmd:
 EOF
 fi
 printf 'instance-id: %s-001\nlocal-hostname: %s\n' "$NAME" "$NAME" > "$TMP/meta-data"
-cloud-localds "$NAME-seed.img" "$TMP/user-data" "$TMP/meta-data"
+
+# One card: cloud-init configures it by itself, and virt-install picks the MAC.
+# Two cards: say which is which, by MAC. Internet stays on the NAT card (lower
+# metric); the LAN card brings no resolver and no IPv6 route — the NAT card is
+# IPv4-only, so an IPv6 route from the LAN would carry the VM's internet
+# traffic. "optional": a LAN that gives no address must not delay the boot.
+SEED_NET=(); NICS=(--network "network=default,model=virtio,filterref=$FILTER")
+if [ -n "$LAN_ACCESS" ]; then
+  new_mac() { openssl rand -hex 3 | sed -E 's/(..)(..)(..)/52:54:00:\1:\2:\3/'; }
+  NAT_MAC=$(new_mac); LAN_MAC=$(new_mac)
+  cat > "$TMP/network-config" <<EOF
+version: 2
+ethernets:
+  nat:
+    match: {macaddress: "$NAT_MAC"}
+    dhcp4: true
+    dhcp4-overrides: {route-metric: 100}
+  lan:
+    match: {macaddress: "$LAN_MAC"}
+    dhcp4: true
+    dhcp4-overrides: {route-metric: 1000, use-dns: false}
+    accept-ra: false
+    optional: true
+EOF
+  SEED_NET=(-N "$TMP/network-config")
+  NICS=(--network "network=default,model=virtio,mac=$NAT_MAC,filterref=$FILTER"
+        --network "type=direct,source=$LAN_IFACE,source.mode=bridge,model=virtio,mac=$LAN_MAC")
+fi
+cloud-localds ${SEED_NET[@]+"${SEED_NET[@]}"} "$NAME-seed.img" "$TMP/user-data" "$TMP/meta-data"
 
 # ---- create ----------------------------------------------------------------
-info "Creating VM '$NAME' (${VCPUS} vCPU, ${MEM} MiB fixed RAM + free-page reporting, ${DISK} GB disk, isolated network)"
+info "Creating VM '$NAME' (${VCPUS} vCPU, ${MEM} MiB fixed RAM + free-page reporting, ${DISK} GB disk, network: $NETWORK)"
 # --memory alone sets <memory> and <currentMemory> to the same value, so the
 # balloon starts EMPTY: the guest boots with all of $MEM and nothing ever
 # takes it away. freePageReporting is one-way — the guest hands back pages it
@@ -142,7 +204,7 @@ virt-install --connect qemu:///system \
   --disk "path=$PWD/$NAME-seed.img,format=raw,bus=virtio" \
   --import \
   --os-variant ubuntu24.04 \
-  --network network=default,model=virtio,filterref=isolate-guest \
+  "${NICS[@]}" \
   --graphics none \
   --console pty,target_type=serial \
   --noautoconsole >/dev/null
@@ -169,12 +231,40 @@ done
 [ -n "$ok" ] || err "SSH not answering after 3 min — check: virsh console $NAME"
 
 # ---- isolation smoke test ---------------------------------------------------
-info "Isolation check"
+info "Network check (asked for: $NETWORK)"
 GW=$(ip route show default | awk '{print $3; exit}')
-"${SSH[@]}" "ping -c1 -W2 $GW >/dev/null 2>&1" \
-  && err "VM can reach the LAN gateway ($GW) — filter NOT working, stop here"
-"${SSH[@]}" "ping -c1 -W2 192.168.122.1 >/dev/null 2>&1" \
-  && err "VM can reach the host — filter NOT working, stop here"
+LAN_IP=
+if [ -n "$LAN_ACCESS" ]; then
+  # Only the guest knows this address: it came from the LAN's DHCP server.
+  for _ in $(seq 1 6); do
+    LAN_IP=$("${SSH[@]}" "for i in /sys/class/net/*; do [ \"\$(cat \$i/address)\" != $LAN_MAC ] || ip -4 -o addr show dev \${i##*/}; done" \
+      | awk '/inet / {sub(/\/.*/,"",$4); print $4; exit}') || LAN_IP=
+    [ -n "$LAN_IP" ] && break
+    sleep 5
+  done
+  if [ -z "$LAN_IP" ]; then
+    LAN_NOTE="NO LAN ADDRESS — nothing answered DHCP. Some networks accept only the host's own MAC"
+  elif "${SSH[@]}" "ping -c1 -W2 $GW >/dev/null 2>&1"; then
+    LAN_NOTE="LAN OK ($LAN_IP)"
+  else
+    LAN_NOTE="LAN address $LAN_IP, but its gateway $GW does not answer ping"
+  fi
+else
+  "${SSH[@]}" "ping -c1 -W2 $GW >/dev/null 2>&1" \
+    && err "VM can reach the LAN gateway ($GW) — filter NOT working, stop here"
+  LAN_NOTE="LAN blocked"
+fi
+if [ -n "$HOST_ACCESS" ]; then
+  if "${SSH[@]}" "ping -c1 -W2 $HOST_GW >/dev/null 2>&1"; then
+    HOST_NOTE="host OK ($HOST_GW)"
+  else
+    HOST_NOTE="HOST NOT ANSWERING at $HOST_GW"
+  fi
+else
+  "${SSH[@]}" "ping -c1 -W2 $HOST_GW >/dev/null 2>&1" \
+    && err "VM can reach the host — filter NOT working, stop here"
+  HOST_NOTE="host blocked"
+fi
 # Retried: SSH answers before the guest's network/DNS is fully up, so a
 # single early attempt can fail on a VM that is actually fine.
 ok=
@@ -183,7 +273,14 @@ for _ in $(seq 1 12); do
   sleep 5
 done
 [ -n "$ok" ] || err "VM has no internet access (tried for ~2 min)"
-echo "    LAN blocked, host blocked, internet OK"
+echo "    $LAN_NOTE, $HOST_NOTE, internet OK"
+# ping passes ufw even where connections do not, so say this whatever it found.
+if [ -n "$HOST_ACCESS" ] && grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; then
+  BRIDGE=$(V net-dumpxml default | sed -nE "s/.*<bridge name='([^']+)'.*/\1/p")
+  echo "    This host runs ufw, which still refuses connections the VM opens to it."
+  echo "    To allow them (isolated VMs stay blocked, by their own filter):"
+  echo "      sudo ufw allow in on $BRIDGE to $HOST_GW"
+fi
 
 # ---- tailscale ---------------------------------------------------------------
 if [ -n "$TSKEY" ]; then
@@ -208,6 +305,7 @@ fi
 info "Done: $NAME"
 cat <<EOF
     login:            ssh $FRIEND@$IP   (your key works until handoff)
+    network:          $NETWORK${LAN_IP:+ — on the LAN as $LAN_IP}${HOST_ACCESS:+ — reaches this host as $HOST_GW}
     disk:             $QCOW2
     console password: $NAME-console-password.txt
     console:          virsh --connect qemu:///system console $NAME

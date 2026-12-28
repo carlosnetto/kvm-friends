@@ -5,7 +5,7 @@
 # ///
 """vm-tui.py — interactive console for the friend VMs.
 
-Lists every VM with its state, IP, CPUs, RAM, disk usage and balloon mode,
+Lists every VM with its state, IP, CPUs, RAM, disk usage, network access and balloon mode,
 starts and stops them, resizes a shut-off VM's CPU and RAM and switches its
 free-page reporting on or off, moves a VM's disk to another folder, and moves
 a VM to another host — so you never have to remember a virsh incantation.
@@ -29,13 +29,18 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Select
+from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Select, Static
 
 MEM_OPTIONS = [("512 MB", 512), ("1 GB", 1024), ("2 GB", 2048), ("4 GB", 4096),
                ("8 GB", 8192), ("16 GB", 16384), ("20 GB", 20480)] + [
                   (f"{gb} GB", gb * 1024) for gb in range(24, 33)]
 DISK_OPTIONS = [("128 GB", 128), ("256 GB", 256), ("512 GB", 512), ("1 TB", 1024)]
 VCPU_OPTIONS = [("1", 1), ("4", 4)] + [(str(n), n) for n in range(8, 21, 2)]
+# Values are create-vm.sh's --network option.
+NETWORK_OPTIONS = [("isolated — internet only", "isolated"),
+                   ("host only — the VM and this host talk to each other", "host"),
+                   ("LAN only — the VM is one more machine on the LAN", "lan"),
+                   ("host and LAN", "host+lan")]
 OLD_DISK_OPTIONS = [("keep it (safer) — delete it by hand later", False),
                     ("delete it once the copy is verified", True)]
 RETIRE_OPTIONS = [("leave this VM defined here (safer)", False),
@@ -54,7 +59,7 @@ VIRSH = ["virsh", "--connect", "qemu:///system"]
 HERE = os.path.dirname(os.path.realpath(__file__))
 REFRESH_SECONDS = 5.0
 
-COLUMNS = ("NAME", "STATE", "IP", "VCPU", "RAM cur/max", "DISK", "BALLOON")
+COLUMNS = ("NAME", "STATE", "IP", "VCPU", "RAM cur/max", "DISK", "NETWORK", "BALLOON")
 
 
 def virsh(*args: str, timeout: int = 60) -> tuple[bool, str]:
@@ -115,6 +120,27 @@ def balloon_on(root: ET.Element | None) -> bool | None:
     if dev is None:
         return False
     return dev.get("model") != "none" and dev.get("freePageReporting") == "on"
+
+
+def network_access(root: ET.Element | None) -> str:
+    """What the VM can reach besides the internet. Same rule as vm_network in
+    vm-lib.sh; "other" means a card carries neither of our filters."""
+    if root is None:
+        return "-"
+    host = lan = False
+    nics = root.findall("./devices/interface")
+    for nic in nics:
+        ref = nic.find("filterref")
+        name = ref.get("filter") if ref is not None else None
+        if nic.get("type") == "direct":
+            lan = True
+        elif name == "isolate-guest-host":
+            host = True
+        elif name != "isolate-guest":
+            return "other"
+    if host or lan:
+        return "+".join(["host"] * host + ["LAN"] * lan)
+    return "isolated" if nics else "none"
 
 
 def set_balloon(name: str, on: bool) -> tuple[bool, str]:
@@ -183,7 +209,7 @@ def fetch_vms() -> tuple[list[dict] | None, str | None]:
         path = qcow2_path(name, root)
         vm = {"name": name, "state": "?", "ip": "-", "vcpu": "-",
               "cur": None, "max": None, "path": path, "disk": disk_usage(path),
-              "balloon": balloon_on(root)}
+              "network": network_access(root), "balloon": balloon_on(root)}
         ok, info = virsh("dominfo", name)
         if ok:
             for line in info.splitlines():
@@ -249,6 +275,7 @@ class CreateVM(ModalScreen[dict | None]):
         border: thick $accent; background: $surface;
     }
     #box > Label { margin-top: 1; }
+    #nethelp { color: $text-muted; }
     #sizes { margin-top: 1; height: auto; }
     #sizes > Vertical { width: 1fr; height: auto; }
     #buttons { margin-top: 1; height: 3; align: right middle; }
@@ -277,6 +304,13 @@ class CreateVM(ModalScreen[dict | None]):
                     yield Select(DISK_OPTIONS, value=256, id="disk", allow_blank=False)
             yield Label("Disk folder (for the .qcow2 — the small files stay here)")
             yield Input(value=HERE, id="folder")
+            yield Label("Network access")
+            yield Select(NETWORK_OPTIONS, value="isolated", id="network",
+                         allow_blank=False)
+            yield Static("LAN: the VM gets the reach of a machine plugged into this "
+                         "host's network. For your own VMs, not a friend's. Needs a "
+                         "wired host; includes the host only if you choose both.",
+                         id="nethelp")
             with Horizontal(id="buttons"):
                 yield Button("Create", variant="success", id="create")
                 yield Button("Cancel", variant="primary", id="cancel")
@@ -303,7 +337,8 @@ class CreateVM(ModalScreen[dict | None]):
             return
         self.dismiss({"name": name, "login": login, "key": key,
                       "tskey": tskey, "mem": mem, "vcpus": vcpus, "disk": disk,
-                      "folder": folder})
+                      "folder": folder,
+                      "network": self.query_one("#network", Select).value})
 
 
 class EditVM(ModalScreen[dict | None]):
@@ -562,8 +597,14 @@ class VMApp(App):
                 ram = f"{human(vm['cur'])}/{human(vm['max'])}"
             colour = {"running": "green", "paused": "yellow"}.get(vm["state"], "yellow")
             balloon = {True: "report", False: "off", None: "-"}[vm["balloon"]]
-            table.add_row(vm["name"], f"[{colour}]{vm['state']}[/]", vm["ip"],
-                          vm["vcpu"], ram, human(vm["disk"]), balloon)
+            # libvirt knows only the address on its own network. With a LAN
+            # card there is a second one, which only the guest can tell.
+            ip = vm["ip"]
+            if ip != "-" and "LAN" in vm["network"]:
+                ip += " (NAT)"
+            table.add_row(vm["name"], f"[{colour}]{vm['state']}[/]", ip,
+                          vm["vcpu"], ram, human(vm["disk"]), vm["network"],
+                          balloon)
         if vms:
             table.move_cursor(row=min(keep, len(vms) - 1))
 
@@ -638,14 +679,15 @@ class VMApp(App):
 
     @work(thread=True, group="create")
     def run_create(self, name: str, login: str, key: str, tskey: str,
-                   mem: int, vcpus: int, disk: int, folder: str) -> None:
+                   mem: int, vcpus: int, disk: int, folder: str,
+                   network: str) -> None:
         script = os.path.join(HERE, "create-vm.sh")
         self.call_from_thread(
             self.notify, f"Creating {name} — this takes a few minutes "
             "(boot, SSH, isolation check, Tailscale)...", timeout=8)
         rc, tail = self.stream(
             [script, name, login, key, tskey, str(mem), str(disk), str(vcpus),
-             folder], timeout=6)
+             folder, "--network", network], timeout=6)
         if rc is None:
             return
         if rc == 0:

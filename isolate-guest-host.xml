@@ -1,0 +1,21 @@
+<filter name='isolate-guest-host' chain='root'>
+  <!-- isolate-guest plus ONE exception: the VM and its host may talk to each
+       other on the libvirt network. For VMs created with host access
+       (create-vm.sh, network option "host" or "host+lan").
+
+       Only the way VM to host needs a rule: host to VM already works, because
+       isolate-guest drops new connections in the other direction only.
+       setup-network.sh fills in the host's address on that network, read from
+       the network's own XML. The host's other addresses, the other VMs and
+       the LAN stay blocked by the drops below (priority 500+): libvirt merges
+       a referenced filter's rules with these and applies them all in priority
+       order, so 300 comes first.
+
+       This lets packets past the VM's filter, not past the host's firewall: a
+       host running ufw (harden-host.sh) still refuses them until told
+       otherwise. See "Network access" in CLAUDE.md. -->
+  <rule action='accept' direction='out' priority='300'>
+    <all dstipaddr='@HOST_GW@'/>
+  </rule>
+  <filterref filter='isolate-guest'/>
+</filter>

@@ -107,12 +107,18 @@ if ! "${SSH[@]}" -o BatchMode=yes -o ConnectTimeout=10 true 2>/dev/null; then
 fi
 
 MACHINE=$(V dumpxml --inactive "$NAME" | grep -o "machine='[^']*'" | head -1 | cut -d\' -f2)
+# Every filter its cards name must exist there, or it does not start; and a LAN
+# card names this host's interface, which must become the destination's.
+FILTERS=$(V dumpxml --inactive "$NAME" | sed -nE "s/.*<filterref filter='([^']+)'.*/\1/p" \
+  | sort -u | grep -vx isolate-guest | tr '\n' ',' || true)
+LAN_CARD=
+case "$(V dumpxml --inactive "$NAME")" in *"<interface type='direct'"*) LAN_CARD=1 ;; esac
 
 # Everything the destination must satisfy, gathered in one round trip. Each
 # is a start failure (or a silent corruption) if missing.
-REMOTE=$("${SSH[@]}" bash -s -- "$RPATH" "$NAME" "$MACHINE" "$TOTAL" "${DISKS[@]}" <<'EOF'
+REMOTE=$("${SSH[@]}" bash -s -- "$RPATH" "$NAME" "$MACHINE" "$TOTAL" "isolate-guest,$FILTERS" "${DISKS[@]}" <<'EOF'
 set -u
-RPATH=$1; NAME=$2; MACHINE=$3; NEED=$4; shift 4
+RPATH=$1; NAME=$2; MACHINE=$3; NEED=$4; FILTERS=$5; shift 5
 DISKS=("$@")
 say() { echo "$1=$2"; }
 V() { virsh --connect qemu:///system "$@"; }
@@ -122,7 +128,15 @@ say rpath "$PWD"
 say writable "$([ -w . ] && echo yes || echo no)"
 command -v virsh >/dev/null && say virsh yes || { say fatal "virsh not installed on destination"; exit 0; }
 V version >/dev/null 2>&1 && say libvirt yes || { say fatal "cannot talk to libvirtd (is the user in the libvirt group?)"; exit 0; }
-V nwfilter-dumpxml isolate-guest >/dev/null 2>&1 && say nwfilter yes || say nwfilter no
+MISS=
+for f in ${FILTERS//,/ }; do V nwfilter-dumpxml "$f" >/dev/null 2>&1 || MISS="$MISS $f"; done
+say nwfilter "${MISS# }"
+IFACE=$(ip route show default | awk 'NR == 1 {print $5}')
+say iface "$IFACE"
+S=/sys/class/net/$IFACE
+if [ -e "$S/wireless" ] || [ -e "$S/phy80211" ]; then say iface_kind Wi-Fi
+elif [ "$(cat "$S/type" 2>/dev/null)" = 1 ]; then say iface_kind ethernet
+else say iface_kind "not Ethernet"; fi
 V net-info default >/dev/null 2>&1 && say network yes || say network no
 V dominfo "$NAME" >/dev/null 2>&1 && say collision yes || say collision no
 V domcapabilities --machine "$MACHINE" >/dev/null 2>&1 && say machine yes || say machine no
@@ -144,7 +158,9 @@ g() { echo "$REMOTE" | grep "^$1=" | head -1 | cut -d= -f2-; }
 RPATH=$(g rpath)                       # canonical, ~ and symlinks resolved
 [ "$(g writable)" = yes ] || err "destination $RPATH is not writable by $RUSER"
 [ "$(g tar)"      = yes ] || err "destination has no tar"
-[ "$(g nwfilter)" = yes ] || err "destination has no 'isolate-guest' nwfilter — run ./setup-network.sh there first"
+[ -z "$(g nwfilter)" ]    || err "destination has no nwfilter '$(g nwfilter)' — with this version of the repo there, run ./setup-network.sh first"
+[ -z "$LAN_CARD" ] || [ "$(g iface_kind)" = ethernet ] \
+  || err "'$NAME' has a card on the LAN, and the destination cannot give it one: its interface '$(g iface)' is $(g iface_kind)"
 [ "$(g network)"  = yes ] || err "destination has no libvirt network 'default' — run ./setup-network.sh there first"
 [ "$(g collision)" = no ] || err "destination already has a domain named '$NAME'"
 [ "$(g machine)"  = yes ] || err "destination libvirt does not support machine type '$MACHINE'.
@@ -239,6 +255,16 @@ for i in "${!DISKS[@]}"; do
     || err "could not find ${XML_PATHS[i]} exactly once in the XML of '$NAME'"
   mv "$DEST_XML.new" "$DEST_XML"
 done
+
+if [ -n "$LAN_CARD" ]; then
+  to="<source dev='$(g iface)'" awk '
+    /<interface type=/ { d = /type=.direct./ }
+    d                  { sub(/<source dev=.[^\047]*\047/, ENVIRON["to"]) }
+    /<\/interface>/    { d = 0 }
+    { print }' "$DEST_XML" > "$DEST_XML.new"
+  mv "$DEST_XML.new" "$DEST_XML"
+  echo "    LAN card: will use '$(g iface)' on $RHOST, with an address from the LAN there"
+fi
 
 info "Hashing ${#FILES[@]} files locally ($(human "$TOTAL"))"
 # Hashed and sent by bare name, from each file's own folder.
