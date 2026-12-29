@@ -36,7 +36,11 @@ The trade-offs are accepted, not overlooked:
   keep the only copy of anything they care about inside their VM — tell
   them so at handoff.
 
-If this ever moves to a host with a separate disk worth using, follow
+On a host with a second disk, a VM's one big file — its `.qcow2` — can live
+there while everything else stays here: pick the **Disk folder** when
+creating the VM, or move it later with `k` in `vm-tui.py` (or
+`./move-disk.sh`). Have that disk mounted at boot (`/etc/fstab`); a VM whose
+disk is not mounted does not start. To move the whole folder instead, follow
 "Moving the folder to another disk" in `CLAUDE.md` — never by symlinking,
 which leaves the domain XML pointing at a path that does not exist.
 
@@ -47,15 +51,18 @@ Versioned (in git):
 | File | Purpose |
 |---|---|
 | `setup-host.sh` | One-time host setup: installs the KVM/libvirt stack (apt) plus uv/Python 3.13 (brew), assuming a virgin machine. Idempotent. |
-| `create-vm.sh` | Creates a VM end to end: prompts for name/login/key (optional Tailscale pre-auth key, RAM, disk size), builds and boots it, runs the isolation check, sets up Tailscale. |
-| `vm-tui.py` | **Interactive console — start this if you don't want to remember commands.** Lists every VM; creates (`n`), starts/stops, edits a shut-off VM's CPU, RAM and balloon (`e`), moves (`m`) and destroys (`d`) them with single keys. Run `./vm-tui.py`; uv builds its environment on first run. |
-| `list-vm.sh` | One-line overview per VM: state, IP, vCPUs, RAM current/max, disk used. Same data as `vm-tui.py`, for scripts and pipes. |
+| `create-vm.sh` | Creates a VM end to end: prompts for name/login/key (optional Tailscale pre-auth key, RAM, disk size, vCPUs, disk folder, network access), builds and boots it, runs the isolation check, sets up Tailscale. |
+| `vm-tui.py` | **Interactive console — start this if you don't want to remember commands.** Lists every VM; creates (`n`), starts/stops, edits a shut-off VM's CPU, RAM and balloon (`e`), moves its disk to another folder (`k`), moves it to another host (`m`) and destroys (`d`) them with single keys. Run `./vm-tui.py`; uv builds its environment on first run. |
+| `list-vm.sh` | One-line overview per VM: state, IP, vCPUs, RAM current/max, disk used, network access. Same data as `vm-tui.py`, for scripts and pipes. |
 | `destroy-vm.sh` | Destroys a VM and all its files (asks you to retype the name; `--yes` to skip). |
+| `move-disk.sh` | Moves a shut-off VM's `.qcow2` to another folder of this host, e.g. a second disk: verified copy (or a rename on the same filesystem), then the domain is redefined. Keeps the old file unless given `--delete-old`; on any failure the VM stays on it. |
+| `vm-lib.sh` | Helpers the VM scripts share (where a VM's disk really is, access for libvirt to a disk folder). Not run directly. |
 | `move-vm.sh` | Moves a VM to another host: pre-flight on the destination, clean shutdown, stream, sha256 verify, redefine there. Never deletes anything on the source. |
 | `harden-host.sh` | Optional host hardening: key-only SSH, ufw default-deny inbound with SSH on Tailscale (when the host runs it) plus everything from the host's own LAN when that LAN is private (a colo box on a public subnet stays Tailscale-only, with the provider's out-of-band console as the fallback). Guests are isolated by `isolate-guest`, not by this. Refuses to run unless the current session is over Tailscale or the private LAN. Idempotent. |
 | `setup-network.sh` | Network isolation setup: defines the nwfilter and replaces the default network. Computes this host's own subnet fresh each run. `--derp <ip>` lets guests reach one private Tailscale DERP relay (tcp/443, udp/3478) and nothing else on the LAN; remembered per host, `--no-derp` removes it. With VMs running it updates only the filter, live. |
 | `setup-derper.sh` | Optional: a private Tailscale DERP relay on this host, so isolated guests on different hosts relay over the LAN instead of a public relay. systemd service with a tailnet TLS cert (renewed monthly), `--verify-clients`, and ufw opened to `--allow` networks only (default: this host's LAN and its guests). Guests reach it via `setup-network.sh --derp <ip>`. Only useful once the relay is reachable by EVERY peer (router forward + public address in the derpMap): a LAN-only relay strands its guests for peers off the LAN — see CLAUDE.md, "Private DERP relay". |
-| `isolate-guest.xml` | libvirt nwfilter applied to every VM's NIC: internet-only egress, no access to the host's local network segment, the host itself, or other VMs. |
+| `isolate-guest.xml` | libvirt nwfilter applied to every VM's NIC on the NAT network: internet-only egress, no access to the host's local network segment, the host itself, or other VMs. |
+| `isolate-guest-host.xml` | The same filter plus one exception, the host itself, for VMs created with host access. |
 | `default-net.xml` | The libvirt NAT network with host DNS disabled — VMs get public DNS (1.1.1.1 / 9.9.9.9) via DHCP. |
 | `CLAUDE.md` | The operational recipe: host bootstrap, VM creation, memory/CPU policy, handoff, teardown, moves. |
 | `HELMCHARTS.md` | Guest-side companion for k3s VMs running Java: memory limits, heap sizing and JVM flags in Helm values. |
@@ -66,7 +73,7 @@ Local only (gitignored):
 | File | Purpose |
 |---|---|
 | `noble-server-cloudimg-amd64.img` | Base image: Ubuntu Server 24.04 LTS cloud image (downloaded at bootstrap, checksum-verified). **Never boot or modify this file** — always copy it. |
-| `<vm-name>.qcow2` | A VM's disk (256 GB virtual by default, thin-provisioned — grows with use). VMs get fixed RAM (16 GB by default) and fixed vCPUs (1, 4, or any even count from 8 to 20; 8 by default), both chosen at creation time. The guest always sees all of its RAM — the virtio balloon is never inflated, and is present only so an idle guest can hand genuinely-free pages back to the host. |
+| `<vm-name>.qcow2` | A VM's disk, here unless another folder was chosen for it (256 GB virtual by default, thin-provisioned — grows with use). VMs get fixed RAM (16 GB by default) and fixed vCPUs (1, 4, or any even count from 8 to 20; 8 by default), both chosen at creation time. The guest always sees all of its RAM — the virtio balloon is never inflated, and is present only so an idle guest can hand genuinely-free pages back to the host. |
 | `<vm-name>-seed.img` | The VM's cloud-init seed (user, SSH keys, hostname, console password). Only used on first boot. |
 | `<vm-name>-console-password.txt` | Password for local serial-console login (not usable over SSH). |
 
@@ -78,10 +85,42 @@ Local only (gitignored):
    public keys: the friend's and Carlos's (Carlos's is temporary, for setup).
 3. `virt-install` with `--import`, `--graphics none`, serial console only,
    NAT network. The VM boots ready in under a minute — no installer runs.
-4. The VM's network is **internet-only**: a packet filter on its virtual NIC
+4. The VM's network is **internet-only** (unless you chose otherwise, see
+   "Network access" below): a packet filter on its virtual NIC
    blocks all access to the host machine, its local network segment and
    the other VMs. You reach the VM over
    Tailscale; the VM reaches only the outside world.
+
+## Network access
+
+Chosen when the VM is created (the form's **Network access** field, or
+`create-vm.sh ... --network <value>`):
+
+| Choice | `--network` | The VM can talk to |
+|---|---|---|
+| isolated (default) | `isolated` | The internet only. |
+| host only | `host` | Also this host, both ways, at the host's address on the VM network (`192.168.122.1`). |
+| LAN only | `lan` | Also the host's local network, as one more machine on it: a second network card with an address from the LAN's own DHCP. Not this host. |
+| host and LAN | `host+lan` | Both. |
+
+**LAN access gives whoever has the VM the same reach as a machine plugged
+into that network. It is for your own VMs, not for a friend's.** No packet
+filter applies to that card, so the VM sees the whole LAN, other VM hosts
+on it included, and the LAN sees the VM.
+
+- LAN access needs a **wired** host; on Wi-Fi it is refused. Some data
+  centres block a second MAC address on a port: the VM then boots normally
+  and just gets no LAN address.
+- A VM and its own host cannot talk over the LAN card (a limit of macvtap,
+  the driver behind it). Choose "host and LAN" if you need both.
+- On a host running ufw (`harden-host.sh`), host access also needs one
+  firewall rule; `create-vm.sh` prints it.
+- The IP shown for a VM is its address on the VM network. The LAN address is
+  printed at creation; later, ask the VM: `ip -4 addr`.
+- An existing VM's access cannot be changed from here yet.
+
+A host set up before this existed needs `./setup-network.sh` once more for
+host access; with VMs running it only updates the filters.
 
 ## What I need from you (the friend) in advance
 
@@ -149,12 +188,13 @@ cd "$KVM_FRIENDS"
 
 | Key | Does |
 |---|---|
-| `n` | Create a new VM (form: name, login, SSH key, optional Tailscale key, RAM, disk, vCPUs). |
+| `n` | Create a new VM (form: name, login, SSH key, optional Tailscale key, RAM, vCPUs, disk size, disk folder, network access). |
 | `s` | Start the selected VM (this is how you wake a dormant one). |
 | `h` | Graceful shutdown — asks the guest to power off cleanly. |
 | `f` | Force off. Like pulling the plug; asks for confirmation first. |
 | `c` | Attach to the serial console (`Ctrl+]` to detach). |
 | `e` | Edit vCPUs, RAM and free-page reporting — shut-off VMs only. |
+| `k` | Move the VM's disk (`.qcow2`) to another folder of this host — shut-off VMs only (runs `move-disk.sh`). |
 | `m` | Move the VM to another host (runs `move-vm.sh`). |
 | `d` | Destroy the VM and its files; asks you to retype the name. |
 | `r` | Refresh now (it also refreshes itself every 5 s). |
@@ -165,6 +205,14 @@ The table refreshes on its own, so after `s` you can watch the state flip to
 the guest has actually booted — ACPI shutdown sent to a VM that is still
 starting is silently discarded, so wait for its IP to show up first (the tool
 warns you if you press `h` too early).
+
+Moving a disk by hand, and back:
+
+```bash
+./move-disk.sh <vm-name> /mnt/disk2/vms                # keeps the old file
+./move-disk.sh <vm-name> /mnt/disk2/vms --delete-old   # deletes it once the copy is verified
+./move-disk.sh <vm-name> "$KVM_FRIENDS"                # back to this folder
+```
 
 `vm-tui.py` needs [uv](https://docs.astral.sh/uv/), which reads the dependency
 block at the top of the script and builds a cached, isolated environment on
@@ -180,10 +228,11 @@ virsh --connect qemu:///system shutdown <vm-name>   # graceful stop
 virsh --connect qemu:///system console <vm-name>    # serial console (exit: Ctrl+])
 virsh --connect qemu:///system autostart <vm-name>  # start on host boot (see note)
 
-# Destroy a VM completely (irreversible):
+# Destroy a VM completely (irreversible); domblklist says where its disk is:
+virsh --connect qemu:///system domblklist <vm-name>
 virsh --connect qemu:///system destroy <vm-name>        # force power-off (if running)
 virsh --connect qemu:///system undefine <vm-name>       # remove definition
-rm "$KVM_FRIENDS"/<vm-name>.qcow2 \
+rm <folder of the disk>/<vm-name>.qcow2 \
    "$KVM_FRIENDS"/<vm-name>-seed.img \
    "$KVM_FRIENDS"/<vm-name>-console-password.txt    # delete disk, seed, password
 ssh-keygen -R <vm-ip>   # forget its host key, or the next VM reusing the IP

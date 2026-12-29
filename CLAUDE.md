@@ -15,7 +15,12 @@ this file.
 
 ## Ground rules
 
-- Everything (disks, seeds, base images) lives in this folder.
+- Everything lives in this folder, with one exception: a VM's `.qcow2`, its
+  one big file, may live in another folder of the same host (another disk).
+  Seeds, console passwords, XML dumps and the base image always stay here.
+  The domain XML is the only record of where a disk is, so scripts must ask
+  libvirt (`vm_qcow2` in `vm-lib.sh`), never assume `$PWD/<name>.qcow2`. See
+  "A VM's disk in another folder" below.
 - Domain XML records **absolute** disk paths. If the folder ever moves,
   the domains must be repointed or they fail to start — see "Moving the
   folder to another disk" below. Do not paper over a move with a symlink
@@ -42,9 +47,12 @@ this file.
 - SSH password auth is always disabled (`ssh_pwauth: false`); access is by
   public key only.
 - Use `--connect qemu:///system` for all virsh/virt-install commands.
-- VMs are internet-only: they must not reach the local network segment,
-  the host, or each other. Every VM NIC gets the `isolate-guest` nwfilter
-  (see "Network isolation" below). Never omit the `filterref`.
+- VMs are internet-only by default: they must not reach the local network
+  segment, the host, or each other. Every NIC on the NAT network gets the
+  `isolate-guest` nwfilter (see "Network isolation" below), or
+  `isolate-guest-host` when host access was asked for. Never omit the
+  `filterref`. The one unfiltered card is the LAN card of a VM created with
+  LAN access — own VMs only, never a friend's. See "Network access" below.
 - This folder is a git repo, portable to any Linux/KVM host. Disks, seeds,
   console passwords and the base image are gitignored — never commit them.
 
@@ -128,6 +136,8 @@ sed "s|@HOST_LAN_RULE@|<rule action='drop' direction='out' priority='506'><all d
 #    with both VMs defined and off).
 virsh --connect qemu:///system nwfilter-undefine isolate-guest || true
 virsh --connect qemu:///system nwfilter-define /tmp/isolate-guest.xml
+#    (setup-network.sh also defines isolate-guest-host.xml, with @HOST_GW@
+#    replaced by the network's address — see "Network access" below.)
 
 # 3. Stop guests talking DNS to the host: dnsmasq serves DHCP only and
 #    pushes public resolvers (1.1.1.1, 9.9.9.9) via DHCP option 6.
@@ -167,12 +177,80 @@ What `isolate-guest.xml` does:
   IPs/DERP relays; direct paths to LAN peers are blocked and fall back to
   relay.
 
+## Network access (optional, per VM, at creation)
+
+`create-vm.sh --network isolated|host|lan|host+lan`, or **Network access** in
+the create form. Default `isolated`: one NAT card with `isolate-guest`, the
+same virt-install line and seed as before the option existed.
+
+**Host.** The NAT card gets `isolate-guest-host`: a `filterref` to
+`isolate-guest` plus an accept, at priority 300, for the host's address on
+the libvirt network. libvirt flattens a referenced filter's rules into one
+list ordered by priority, so 300 is evaluated before the drops (500+). Only
+VM -> host needs a rule; host -> VM always worked. `setup-network.sh` defines
+the filter on every host, reading the address from the network's XML. The
+host's other addresses, sibling VMs and the LAN stay blocked; DHCP and the
+public resolvers are untouched.
+
+nwfilter's accept only lets a packet past the VM's own chain; the host's
+firewall still judges it afterwards. With ufw on (`harden-host.sh`: deny
+incoming) the VM can ping the host but not connect. `create-vm.sh` prints the
+rule instead of running sudo:
+
+```bash
+sudo ufw allow in on virbr0 to 192.168.122.1
+```
+
+That does not open the host to isolated VMs: their filter drops the packet
+before ufw sees it.
+
+**LAN.** Opening the filter would only open the way out: behind NAT no
+neighbour can reach the VM. So the VM gets a second card, `<interface
+type='direct'>` (macvtap, bridge mode) on the default route's interface, with
+an address from the LAN's DHCP. The host's own network is not touched: no
+bridge to create, nothing that can cut off a remote host. The seed then
+carries a network config with both cards matched by MAC: internet stays on
+the NAT card (metric 100 against 1000), the LAN card gives no resolver and
+no IPv6 route (the NAT card is IPv4-only, so an IPv6 route from the LAN would
+take over the VM's internet traffic), and it is `optional`, so a LAN that
+gives no address does not delay the boot.
+
+Limits, all inherent to macvtap:
+
+- **nwfilter does not apply to that card.** The VM reaches everything a
+  machine plugged into the LAN would, other VM hosts included: a hardened
+  host accepts everything from its private LAN. Own VMs only.
+- The VM and its own host cannot talk over it. That is why host access is a
+  separate choice.
+- Not over Wi-Fi: an access point accepts only the MAC that associated.
+  Refused before anything is created, as is a default route that is not
+  Ethernet (a tunnel).
+- Some data centres allow one MAC per port. The VM boots and works, without a
+  LAN address; `create-vm.sh` says so.
+- Two VMs with LAN cards on one host reach each other over them.
+- libvirt does not know the LAN address (its DHCP server did not give it), so
+  the TUI and `list-vm.sh` show the NAT one. Ask the guest: `ip -4 addr`.
+
+To prove it on a host — run inside the VM; `<gw>` is 192.168.122.1, `<nbr>` a
+LAN machine, `<port>` something listening on that address:
+
+```bash
+ping -c1 -W2 <gw>;  nc -zvw3 <gw> 22        # host access: both work (ufw rule in place)
+ping -c1 -W2 <nbr>; nc -zvw3 <nbr> <port>   # LAN access: both work
+ip route get 1.1.1.1                        # always via <gw>, the NAT card
+ip route get <nbr>                          # with LAN access: straight out of the LAN card
+```
+
+In an isolated VM all four probes must fail. From `<nbr>`, `ssh
+<login>@<the VM's LAN address>` must work with LAN access.
+
 ## Recipe
 
 Automated: `./create-vm.sh [name] [login] ['ssh-... key'] [tskey] [mem-mib]
-[disk-gib] [vcpus]` runs everything in this section plus the after-boot
+[disk-gib] [vcpus] [disk-folder] [--network isolated|host|lan|host+lan]` runs everything in this section plus the after-boot
 checks and Tailscale install (prompts for missing name/login/key; RAM
-defaults to 16384 MiB, disk to 256 GiB, vCPUs to 8; if the base image is
+defaults to 16384 MiB, disk to 256 GiB, vCPUs to 8, disk folder to this
+one; if the base image is
 missing it runs `setup-host.sh` first to fetch it rather than erroring
 out). The manual steps below remain the reference.
 
@@ -610,7 +688,8 @@ non-pty SSH command. Only the "up" step is manual:
 single-key create (`n`), start (`s`), graceful shutdown (`h`), force off
 (`f`, confirmed), serial console (`c`), edit (`e`, shut-off VMs only — see
 "Editing a VM's CPU, RAM and balloon" above), move to another host (`m`,
-see "Moving a VM to another host" below) and destroy (`d`, retype the
+see "Moving a VM to another host" below), move its disk to another folder
+(`k`, see "A VM's disk in another folder" below) and destroy (`d`, retype the
 name). It is a Textual app run through uv: the PEP 723 metadata block at
 the top of the script declares `requires-python` and `textual`, and
 `uv run` builds a cached environment on first use, so there is nothing to
@@ -632,13 +711,16 @@ VM has an IP before shutting it down, or the VM will look stuck.
 ## Destroying a VM (only when Carlos explicitly asks)
 
 Automated: `./destroy-vm.sh <name>` (retype the name to confirm, or
-`--yes`). Overview of all VMs: `./list-vm.sh`, or `./vm-tui.py` for the
+`--yes`). It deletes the qcow2 wherever it is, but only a file the domain
+itself lists and that is called `<name>.qcow2`; a file of that name here
+that the domain does not use (an old copy) is left and mentioned. Overview of all VMs: `./list-vm.sh`, or `./vm-tui.py` for the
 interactive view. Manual equivalent:
 
 ```bash
+virsh --connect qemu:///system domblklist ${NAME}   # note where the qcow2 is
 virsh --connect qemu:///system destroy ${NAME}      # if running
 virsh --connect qemu:///system undefine ${NAME}
-rm ./${NAME}.qcow2 ./${NAME}-seed.img ./${NAME}-console-password.txt
+rm <disk path> ./${NAME}-seed.img ./${NAME}-console-password.txt
 ssh-keygen -R <vm-ip>   # clear stale host key so a reused IP doesn't warn
 ```
 
@@ -670,6 +752,36 @@ Lubuntu 24.04, and a rented ReliableSite dedicated server has too. Notes
 for that provider (its v2 REST API, its quirks, an outage runbook) live in
 `reliablesite/README.md`, with a read-only status script alongside
 (`reliablesite/rs_status.py`); not in use right now, but still valid.
+
+## A VM's disk in another folder
+
+For a host with a second disk. At creation: the **Disk folder** field of the
+create form, or the 8th argument of `create-vm.sh`. Later: `k` in
+`./vm-tui.py`, or `./move-disk.sh <name> <folder> [--delete-old]` (give this
+folder to bring the disk back). Only the qcow2 moves.
+
+- **The folder** must be an absolute path to an existing folder you can write
+  to, holding no file of that name; only plain characters, since the path
+  goes into XML and option lists. Its symlink-free path is what gets
+  recorded.
+- **libvirt-qemu's access** is what `setup-host.sh` gives this folder: `rwx`
+  on it, `x` on every parent. The scripts add the ACLs they can; where that
+  needs root they stop before creating anything and print the `sudo setfacl`
+  line. A filesystem without ACLs (exFAT, some network mounts) won't do.
+- **Moving** needs the VM shut off: no managed save, snapshots or backing
+  file. Same filesystem: a rename. Another one: sparse copy to
+  `<name>.qcow2.partial.*`, fsync, `cmp` against the original, rename. Then
+  the domain is redefined with that one `<source file=...>` changed and
+  checked with `domblklist`. A failure or Ctrl-C at any point leaves the VM
+  defined on the old file; so does a VM started during the copy (its file's
+  timestamps give it away). Only a `kill -9` or a power cut in the instant
+  between the rename and the define of a same-filesystem move can leave them
+  apart: `mv` the file back.
+- **The old file** is kept by default. It is a full copy with the same
+  Tailscale key: delete it once the VM has booted from the new place, never
+  attach it to a second VM.
+- The mount must be in `/etc/fstab`. "Moving the folder to another disk"
+  below rewrites only paths inside this folder, so it leaves these alone.
 
 ## Moving the folder to another disk
 
@@ -714,17 +826,18 @@ this host**; `--retire-source` only undefines the source domain (the disk
 files stay as a cold backup). The manual steps below remain the reference.
 
 Two things it does automatically that are easy to get wrong by hand: it
-refuses to start unless the destination already has the `isolate-guest`
-nwfilter, the `default` network, the machine type and free space, and it
+refuses to start unless the destination already has every nwfilter the VM
+uses (`isolate-guest`, and `isolate-guest-host` with host access), the `default` network, the machine type and free space, and it
 verifies sha256 on both sides *before* defining the domain — a bad copy
 leaves nothing registered on the far side.
 
 The disk set it moves comes from the domain's own block list (`virsh
 domblklist`), not an assumed qcow2+seed pair, so it also works for a VM
 outside the create-vm.sh cloud-init recipe — e.g. a hand-built guest with a
-different disk layout (no seed, an empty cdrom slot). Every disk the domain
-actually uses must still live directly in this folder, per "Ground rules"
-above; one that doesn't is refused rather than silently skipped.
+different disk layout (no seed, an empty cdrom slot). A disk may live in any
+folder here; over there every file lands in the kvm-friends folder, and each
+path in the XML is rewritten to it. Two disks with the same file name are
+refused, since they would overwrite each other.
 
 **The VM keeps its Tailscale identity**, so once booted on the far side it
 answers on the same 100.x address and the friend notices nothing but the
@@ -739,7 +852,9 @@ Separately, the XML is redefined rather than rebuilt, so **name, UUID and
 MAC** survive too — the MAC because cloud-init pinned it into the guest's
 netplan `match:` rule (a fresh one boots the VM with no network), the rest
 because anything keyed on them should still match. The only thing the
-script changes in the XML is the absolute disk paths.
+script changes in the XML is the absolute disk paths and, for a VM with a
+LAN card, the interface that card hangs on: it becomes the destination's
+default-route interface (refused if that one is Wi-Fi or not Ethernet).
 
 The flip side of a portable identity is that it must not be duplicated: two
 copies of the same disk share one node key and would fight over it. That is
@@ -1272,6 +1387,22 @@ its files aside as a cold backup rather than leaving them startable.
 - 2026-10-13: vCPU menu in `vm-tui.py` (create and edit forms share
   `VCPU_OPTIONS`) now offers every even count from 8 to 20 (8, 10, ... 20)
   above the existing 1 and 4, instead of 8/12/16 only. Still defaults to 8.
+- 2026-12-28: a VM's qcow2 can live in another folder (create form, 8th
+  argument of `create-vm.sh`), and `move-disk.sh` + `k` move an existing one.
+  Everything that assumed `$PWD/<name>.qcow2` now asks the domain through
+  `vm-lib.sh`; `move-vm.sh` no longer refuses a disk outside this folder.
+  Tested against stubbed `virsh` and stand-ins for the GNU tools, with
+  real qcow2 files: each step failing in turn, Ctrl-C, and a VM started
+  mid-copy all left the VM on its old, unchanged file. **Not yet exercised
+  on a real libvirt host.**
+- 2026-12-28: network access per VM, chosen at creation (`--network`, and the
+  create form): the host, the LAN, both, or neither as before. NETWORK column
+  in the TUI and `list-vm.sh`. The rule order was checked in libvirt 10.0's
+  source; the scripts were tested against stubs, including that an isolated
+  VM gets the same virt-install line, seed and filter as before. **No packet
+  has crossed it yet**: run the checks in "Network access" on a real host.
+  Found on the way: `setup-network.sh` stopped silently on a host where the
+  filter was not defined yet (`pipefail` on the uuid lookup). Fixed.
 
 ## Private DERP relay (optional)
 
