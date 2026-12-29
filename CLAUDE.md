@@ -35,12 +35,10 @@ this file.
   accepts a 6th argument to override, in GiB — the TUI offers 128/256/
   512/1024).
 - RAM: every VM gets a fixed 16 GB by default — the guest boots with all
-  of it and nothing ever takes it away. The virtio balloon is present but
-  **never inflated**; it is there only for free-page reporting, so an idle
-  guest hands genuinely-free pages back to the host on its own
-  (`--memballoon model=virtio,freePageReporting=on`). It is a per-domain
-  attribute, switchable on an existing VM while it is shut off — `e` in
-  `./vm-tui.py`. See "Memory management" below for resizing, overcommit and
+  of it and nothing ever takes it away. Free-page reporting (the virtio
+  balloon, never inflated) is **off by default** since 2026-12-29: VMs were
+  not stable enough with it. It is a per-domain attribute, switchable while
+  the VM is shut off — `e` in `./vm-tui.py`. See "Memory management" below for resizing, overcommit and
   host swap sizing.
 - CPU: fixed vCPUs, chosen at creation time (1, 4, or any even count from
   8 to 20 — the host has 32 threads). Defaults to 8.
@@ -177,7 +175,7 @@ What `isolate-guest.xml` does:
   IPs/DERP relays; direct paths to LAN peers are blocked and fall back to
   relay.
 
-## Network access (optional, per VM, at creation)
+## Network access (optional, per VM)
 
 `create-vm.sh --network isolated|host|lan|host+lan`, or **Network access** in
 the create form. Default `isolated`: one NAT card with `isolate-guest`, the
@@ -321,7 +319,7 @@ rm user-data meta-data
 virt-install --connect qemu:///system \
   --name ${NAME} \
   --memory ${MEM} \
-  --memballoon model=virtio,freePageReporting=on,stats.period=10 \
+  --memballoon model=none \
   --vcpus ${VCPUS} \
   --disk path=$PWD/${NAME}.qcow2,format=qcow2,bus=virtio \
   --disk path=$PWD/${NAME}-seed.img,format=raw,bus=virtio \
@@ -356,9 +354,11 @@ is given `--memory` only, so `<memory>` and `<currentMemory>` come out
 equal and **the balloon starts empty**: the guest boots seeing all of its
 RAM, and no host action ever reduces it.
 
-The balloon device is still attached
-(`--memballoon model=virtio,freePageReporting=on,stats.period=10`) for one
-reason: **free page reporting**. The guest's page allocator reports runs of
+**New VMs have no balloon device** (`--memballoon model=none`, since
+2026-12-29: VMs were not stable enough with it). Such a VM never gives memory
+back while it runs, so count its full size. Switched on for a VM
+(`model=virtio,freePageReporting=on`), the device serves one
+purpose: **free page reporting**. The guest's page allocator reports runs of
 pages sitting on its own free list, and the host `madvise`-frees them. It
 is automatic, guest-driven, and one-way — the host never asks the guest for
 anything, so there is no way for it to squeeze a running VM.
@@ -407,9 +407,9 @@ Both calls, always, and in that order when growing: `setmaxmem` alone
 leaves `<currentMemory>` behind and boots the VM with an inflated balloon —
 exactly the failure above.
 
-### Adding reporting to a VM created before 2026-09-11
+### Switching reporting on for a VM that has none
 
-VMs made by the older recipe carry `<memballoon model='none'/>` and will
+VMs made before 2026-09-11 or since 2026-12-29 carry `<memballoon model='none'/>` and will
 never report anything back. The device cannot be added to a running domain
 here, so this needs a shutdown — but it is a pure XML edit, no reinstall
 and nothing inside the guest to change (Ubuntu 24.04's kernel has both
@@ -1403,6 +1403,16 @@ its files aside as a cold backup rather than leaving them startable.
   has crossed it yet**: run the checks in "Network access" on a real host.
   Found on the way: `setup-network.sh` stopped silently on a host where the
   filter was not defined yet (`pipefail` on the uuid lookup). Fixed.
+
+- 2026-12-29: network access as two switches (this host, LAN) in the create and
+  edit forms of `vm-tui.py`; `create-vm.sh --network` is unchanged. Edit rewrites
+  the domain's XML, which stays the only record: no side file to disagree with it
+  after a move. Start checks the cards first, because a VM moved with a
+  `move-vm.sh` from before 2026-12-28 still named the old host's interface and
+  could not start. The LAN card's MAC comes from the VM's UUID, so off and on
+  again is the same card. `guest-lan.sh` sets a later card up inside the guest.
+- 2026-12-29: free-page reporting off by default for new VMs (`--memballoon
+  model=none`): not stable enough in use. Existing VMs keep what they have.
 
 ## Private DERP relay (optional)
 
