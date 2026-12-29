@@ -52,7 +52,8 @@ Versioned (in git):
 |---|---|
 | `setup-host.sh` | One-time host setup: installs the KVM/libvirt stack (apt) plus uv/Python 3.13 (brew), assuming a virgin machine. Idempotent. |
 | `create-vm.sh` | Creates a VM end to end: prompts for name/login/key (optional Tailscale pre-auth key, RAM, disk size, vCPUs, disk folder, network access), builds and boots it, runs the isolation check, sets up Tailscale. |
-| `vm-tui.py` | **Interactive console — start this if you don't want to remember commands.** Lists every VM; creates (`n`), starts/stops, edits a shut-off VM's CPU, RAM and balloon (`e`), moves its disk to another folder (`k`), moves it to another host (`m`) and destroys (`d`) them with single keys. Run `./vm-tui.py`; uv builds its environment on first run. |
+| `vm-tui.py` | **Interactive console — start this if you don't want to remember commands.** Lists every VM; creates (`n`), starts/stops, edits a shut-off VM's CPU, RAM, balloon and network access (`e`), moves its disk to another folder (`k`), moves it to another host (`m`) and destroys (`d`) them with single keys. Run `./vm-tui.py`; uv builds its environment on first run. |
+| `guest-lan.sh` | Run once, `./guest-lan.sh <vm> <login>`: sets up the LAN card inside a VM that got it after it was created. |
 | `list-vm.sh` | One-line overview per VM: state, IP, vCPUs, RAM current/max, disk used, network access. Same data as `vm-tui.py`, for scripts and pipes. |
 | `destroy-vm.sh` | Destroys a VM and all its files (asks you to retype the name; `--yes` to skip). |
 | `move-disk.sh` | Moves a shut-off VM's `.qcow2` to another folder of this host, e.g. a second disk: verified copy (or a rename on the same filesystem), then the domain is redefined. Keeps the old file unless given `--delete-old`; on any failure the VM stays on it. |
@@ -73,7 +74,7 @@ Local only (gitignored):
 | File | Purpose |
 |---|---|
 | `noble-server-cloudimg-amd64.img` | Base image: Ubuntu Server 24.04 LTS cloud image (downloaded at bootstrap, checksum-verified). **Never boot or modify this file** — always copy it. |
-| `<vm-name>.qcow2` | A VM's disk, here unless another folder was chosen for it (256 GB virtual by default, thin-provisioned — grows with use). VMs get fixed RAM (16 GB by default) and fixed vCPUs (1, 4, or any even count from 8 to 20; 8 by default), both chosen at creation time. The guest always sees all of its RAM — the virtio balloon is never inflated, and is present only so an idle guest can hand genuinely-free pages back to the host. |
+| `<vm-name>.qcow2` | A VM's disk, here unless another folder was chosen for it (256 GB virtual by default, thin-provisioned — grows with use). VMs get fixed RAM (16 GB by default) and fixed vCPUs (1, 4, or any even count from 8 to 20; 8 by default), both chosen at creation time. The guest always sees all of its RAM. Free-page reporting (the virtio balloon) is off by default; `e` in `vm-tui.py` switches it per VM. |
 | `<vm-name>-seed.img` | The VM's cloud-init seed (user, SSH keys, hostname, console password). Only used on first boot. |
 | `<vm-name>-console-password.txt` | Password for local serial-console login (not usable over SSH). |
 
@@ -93,7 +94,8 @@ Local only (gitignored):
 
 ## Network access
 
-Chosen when the VM is created (the form's **Network access** field, or
+Two switches in the menu, when a VM is created (`n`) or later with the VM shut off (`e`):
+**This host** and **LAN address**, each on or off (or, at creation,
 `create-vm.sh ... --network <value>`):
 
 | Choice | `--network` | The VM can talk to |
@@ -117,7 +119,11 @@ on it included, and the LAN sees the VM.
   firewall rule; `create-vm.sh` prints it.
 - The IP shown for a VM is its address on the VM network. The LAN address is
   printed at creation; later, ask the VM: `ip -4 addr`.
-- An existing VM's access cannot be changed from here yet.
+- A LAN card added later (`e`) must be set up inside the VM once: start it, then
+  `./guest-lan.sh <vm> <login>`. Switched off and on again, the card keeps its address.
+- Host access needs `./setup-network.sh` run once on the host; the menu says so.
+- The two switches are in the VM's own definition and go with it when it moves. When a VM
+  starts from the menu, a LAN card that names another host's interface is put on this host's.
 
 A host set up before this existed needs `./setup-network.sh` once more for
 host access; with VMs running it only updates the filters.
@@ -193,7 +199,7 @@ cd "$KVM_FRIENDS"
 | `h` | Graceful shutdown — asks the guest to power off cleanly. |
 | `f` | Force off. Like pulling the plug; asks for confirmation first. |
 | `c` | Attach to the serial console (`Ctrl+]` to detach). |
-| `e` | Edit vCPUs, RAM and free-page reporting — shut-off VMs only. |
+| `e` | Edit vCPUs, RAM, free-page reporting and network access — shut-off VMs only. |
 | `k` | Move the VM's disk (`.qcow2`) to another folder of this host — shut-off VMs only (runs `move-disk.sh`). |
 | `m` | Move the VM to another host (runs `move-vm.sh`). |
 | `d` | Destroy the VM and its files; asks you to retype the name. |

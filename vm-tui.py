@@ -7,7 +7,8 @@
 
 Lists every VM with its state, IP, CPUs, RAM, disk usage, network access and balloon mode,
 starts and stops them, resizes a shut-off VM's CPU and RAM and switches its
-free-page reporting on or off, moves a VM's disk to another folder, and moves
+free-page reporting on or off, switches its access to this host and to the LAN
+on or off, moves a VM's disk to another folder, and moves
 a VM to another host — so you never have to remember a virsh incantation.
 
     ./vm-tui.py
@@ -18,6 +19,7 @@ Python. Keys are shown in the footer.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -29,18 +31,16 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Select, Static
+from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, Select, Static
 
 MEM_OPTIONS = [("512 MB", 512), ("1 GB", 1024), ("2 GB", 2048), ("4 GB", 4096),
                ("8 GB", 8192), ("16 GB", 16384), ("20 GB", 20480)] + [
                   (f"{gb} GB", gb * 1024) for gb in range(24, 33)]
 DISK_OPTIONS = [("128 GB", 128), ("256 GB", 256), ("512 GB", 512), ("1 TB", 1024)]
 VCPU_OPTIONS = [("1", 1), ("4", 4)] + [(str(n), n) for n in range(8, 21, 2)]
-# Values are create-vm.sh's --network option.
-NETWORK_OPTIONS = [("isolated — internet only", "isolated"),
-                   ("host only — the VM and this host talk to each other", "host"),
-                   ("LAN only — the VM is one more machine on the LAN", "lan"),
-                   ("host and LAN", "host+lan")]
+HOST_LABEL = "This host: the VM and this host can talk to each other"
+LAN_LABEL = "LAN address: the VM and the local computers can talk to each other"
+FILTER_FOR_HOST = {True: "isolate-guest-host", False: "isolate-guest"}
 OLD_DISK_OPTIONS = [("keep it (safer) — delete it by hand later", False),
                     ("delete it once the copy is verified", True)]
 RETIRE_OPTIONS = [("leave this VM defined here (safer)", False),
@@ -143,6 +143,110 @@ def network_access(root: ET.Element | None) -> str:
     return "isolated" if nics else "none"
 
 
+def define(name: str, root: ET.Element) -> tuple[bool, str]:
+    with tempfile.NamedTemporaryFile("w", suffix=".xml", prefix=f"{name}-",
+                                     delete=False) as fh:
+        fh.write(ET.tostring(root, encoding="unicode"))
+        path = fh.name
+    try:
+        return virsh("define", path)
+    finally:
+        os.unlink(path)
+
+
+def lan_iface() -> tuple[str | None, str]:
+    """The interface a LAN card hangs on, or why there is none. Same rule as
+    check_lan_iface in vm-lib.sh."""
+    try:
+        out = subprocess.run(["ip", "route", "show", "default"], text=True,
+                             capture_output=True, timeout=10).stdout.split()
+        dev = out[out.index("dev") + 1]
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return None, "this host has no default route, so no LAN interface to use"
+    path = f"/sys/class/net/{dev}"
+    if os.path.exists(f"{path}/wireless") or os.path.exists(f"{path}/phy80211"):
+        return None, f"this host is on Wi-Fi ({dev}), which cannot carry a VM's card"
+    try:
+        with open(f"{path}/type", encoding="ascii") as fh:
+            ethernet = fh.read().strip() == "1"
+    except OSError:
+        ethernet = False
+    return (dev, "") if ethernet else (None, f"{dev} is not an Ethernet interface")
+
+
+def link_up(dev: str) -> bool:
+    try:
+        with open(f"/sys/class/net/{dev}/operstate", encoding="ascii") as fh:
+            return fh.read().strip() == "up"
+    except OSError:
+        return False
+
+
+def set_network(name: str, host: bool, lan: bool) -> tuple[bool, str]:
+    """Switch the VM's access to this host and to the LAN, each on or off.
+
+    The domain's XML is the only record of the two: it goes with the VM when
+    the VM moves, so there is no second file to disagree with it. Safe only
+    while the domain is off, which the caller enforces."""
+    root = domain_xml(name)
+    devices = root.find("./devices") if root is not None else None
+    if root is None or devices is None:
+        return False, f"could not read {name}'s XML"
+    want = FILTER_FOR_HOST[host]
+    ok, _ = virsh("nwfilter-dumpxml", want)
+    if not ok:
+        return False, f"this host has no filter '{want}' — run ./setup-network.sh once"
+    cards = devices.findall("interface")
+    for nic in cards:
+        ref = nic.find("filterref")
+        if nic.get("type") != "direct" and ref is not None:
+            ref.set("filter", want)
+    direct = [nic for nic in cards if nic.get("type") == "direct"]
+    if not lan:
+        for nic in direct:
+            devices.remove(nic)
+    elif not direct:
+        dev, why = lan_iface()
+        if dev is None:
+            return False, f"LAN access: {why}"
+        # The MAC comes from the VM's UUID: off and on again gives the same one,
+        # so the router and the guest's own network file still know the card.
+        h = hashlib.sha256(f"{root.findtext('uuid')} lan".encode()).hexdigest()
+        nic = ET.SubElement(devices, "interface", type="direct")
+        ET.SubElement(nic, "mac", address=f"52:54:00:{h[:2]}:{h[2:4]}:{h[4:6]}")
+        ET.SubElement(nic, "source", dev=dev, mode="bridge")
+        ET.SubElement(nic, "model", type="virtio")
+    return define(name, root)
+
+
+def ready_network(name: str) -> tuple[bool, str]:
+    """Before a start: does this host have what the VM's cards name? A VM that
+    came from another host can name that host's interface or a filter missing
+    here. Fixes the interface; returns (may start, what was done or is wrong)."""
+    root = domain_xml(name)
+    if root is None:
+        return True, ""      # let the start itself say what is wrong
+    changed = []
+    for nic in root.findall("./devices/interface"):
+        ref = nic.find("filterref")
+        want = ref.get("filter", "") if ref is not None else ""
+        if want and not virsh("nwfilter-dumpxml", want)[0]:
+            return False, f"this host has no filter '{want}' — run ./setup-network.sh once"
+        src = nic.find("source")
+        if nic.get("type") != "direct" or src is None or link_up(src.get("dev", "")):
+            continue
+        dev, why = lan_iface()
+        if dev is None:
+            return False, f"LAN access: {why}"
+        if dev != src.get("dev"):
+            changed.append(f"{src.get('dev')} -> {dev}")
+            src.set("dev", dev)
+    if not changed:
+        return True, ""
+    ok, out = define(name, root)
+    return (True, "LAN card moved to this host's interface: " + ", ".join(changed)) if ok else (False, out)
+
+
 def set_balloon(name: str, on: bool) -> tuple[bool, str]:
     """Rewrite the domain's <memballoon> and redefine it.
 
@@ -168,14 +272,7 @@ def set_balloon(name: str, on: bool) -> tuple[bool, str]:
         ET.SubElement(dev, "stats").set("period", "10")
     else:
         dev.set("model", "none")
-    with tempfile.NamedTemporaryFile("w", suffix=".xml", prefix=f"{name}-",
-                                     delete=False) as fh:
-        fh.write(ET.tostring(root, encoding="unicode"))
-        path = fh.name
-    try:
-        return virsh("define", path)
-    finally:
-        os.unlink(path)
+    return define(name, root)
 
 
 def qcow2_path(name: str, root: ET.Element | None) -> str | None:
@@ -305,12 +402,11 @@ class CreateVM(ModalScreen[dict | None]):
             yield Label("Disk folder (for the .qcow2 — the small files stay here)")
             yield Input(value=HERE, id="folder")
             yield Label("Network access")
-            yield Select(NETWORK_OPTIONS, value="isolated", id="network",
-                         allow_blank=False)
+            yield Checkbox(HOST_LABEL, value=False, id="host")
+            yield Checkbox(LAN_LABEL, value=False, id="lan")
             yield Static("LAN: the VM gets the reach of a machine plugged into this "
                          "host's network. For your own VMs, not a friend's. Needs a "
-                         "wired host; includes the host only if you choose both.",
-                         id="nethelp")
+                         "wired host. Both off: the internet only.", id="nethelp")
             with Horizontal(id="buttons"):
                 yield Button("Create", variant="success", id="create")
                 yield Button("Cancel", variant="primary", id="cancel")
@@ -338,18 +434,21 @@ class CreateVM(ModalScreen[dict | None]):
         self.dismiss({"name": name, "login": login, "key": key,
                       "tskey": tskey, "mem": mem, "vcpus": vcpus, "disk": disk,
                       "folder": folder,
-                      "network": self.query_one("#network", Select).value})
+                      "network": {(False, False): "isolated", (True, False): "host",
+                                  (False, True): "lan", (True, True): "host+lan"}[
+                          self.query_one("#host", Checkbox).value,
+                          self.query_one("#lan", Checkbox).value]})
 
 
 class EditVM(ModalScreen[dict | None]):
-    """Resize a shut-off VM's CPU and RAM and switch free-page reporting on or
-    off. Disk is deliberately not editable: growing it needs qemu-img plus a
+    """Resize a shut-off VM's CPU and RAM and switch free-page reporting, access
+    to this host and access to the LAN on or off. Disk is deliberately not editable: growing it needs qemu-img plus a
     resize inside the guest, which is not a one-keystroke operation."""
 
     CSS = """
     EditVM { align: center middle; }
     #box {
-        padding: 1 2; width: 66; height: auto; border: thick $accent;
+        padding: 1 2; width: 78; height: auto; max-height: 100%; border: thick $accent;
         background: $surface;
     }
     #box > Label { margin-top: 1; }
@@ -357,16 +456,20 @@ class EditVM(ModalScreen[dict | None]):
     """
 
     def __init__(self, name: str, vcpus: int, mem_mib: int, disk: str,
-                 balloon: bool) -> None:
+                 balloon: bool, network: str) -> None:
         super().__init__()
         self.vm_name = name
         self.vcpus = vcpus
         self.mem_mib = mem_mib
         self.disk = disk
         self.balloon = balloon
+        self.host = "host" in network
+        self.lan = "LAN" in network
+        # A card without our filters ("other"), or no card: not ours to change.
+        self.net_known = network not in ("other", "none", "-")
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="box"):
+        with VerticalScroll(id="box"):
             yield Label(f"[b]Edit {self.vm_name}[/]  (currently shut off)")
             yield Label("RAM (fixed, balloon never inflated)")
             yield Select(options_with(MEM_OPTIONS, self.mem_mib, mem_label),
@@ -377,6 +480,12 @@ class EditVM(ModalScreen[dict | None]):
             yield Label("Free-page reporting (balloon)")
             yield Select(BALLOON_OPTIONS, value=self.balloon, id="balloon",
                          allow_blank=False)
+            yield Label("Network access" + ("" if self.net_known else
+                        " — set up by hand on this VM, not editable here"))
+            yield Checkbox(HOST_LABEL, value=self.host, id="host",
+                           disabled=not self.net_known)
+            yield Checkbox(LAN_LABEL, value=self.lan, id="lan",
+                           disabled=not self.net_known)
             yield Label(f"Disk: {self.disk} used — not editable here")
             with Horizontal(id="buttons"):
                 yield Button("Apply", variant="success", id="apply")
@@ -389,13 +498,17 @@ class EditVM(ModalScreen[dict | None]):
         mem = self.query_one("#mem", Select).value
         vcpus = self.query_one("#vcpus", Select).value
         balloon = self.query_one("#balloon", Select).value
+        host = self.query_one("#host", Checkbox).value
+        lan = self.query_one("#lan", Checkbox).value
+        net = (host, lan) if (host, lan) != (self.host, self.lan) else None
         if (mem == self.mem_mib and vcpus == self.vcpus
-                and balloon == self.balloon):
+                and balloon == self.balloon and net is None):
             self.app.notify("nothing changed")
             self.dismiss(None)
             return
         self.dismiss({"name": self.vm_name, "mem": mem, "vcpus": vcpus,
-                      "balloon": balloon})
+                      "balloon": balloon, "net": net,
+                      "lan_added": lan and not self.lan})
 
 
 class MoveVM(ModalScreen[dict | None]):
@@ -627,6 +740,21 @@ class VMApp(App):
             timeout=6 if ok else 10)
         self.refresh_vms()
 
+    @work(thread=True, group="action")
+    def run_start(self, name: str) -> None:
+        ok, note = ready_network(name)
+        if note:
+            self.call_from_thread(
+                self.notify, f"{name}: {note}", markup=False,
+                severity="information" if ok else "error", timeout=15)
+        if ok:
+            ok, out = virsh("start", name)
+            self.call_from_thread(
+                self.notify, out.splitlines()[0] if out else f"start {name}: ok",
+                severity="information" if ok else "error", markup=False,
+                timeout=6 if ok else 10)
+        self.refresh_vms()
+
     def action_start(self) -> None:
         vm = self.selected
         if not vm:
@@ -637,7 +765,7 @@ class VMApp(App):
             self.notify(f"{vm['name']}'s disk is being moved — wait for it",
                         severity="warning", timeout=8)
         else:
-            self.run_virsh("start", vm["name"])
+            self.run_start(vm["name"])
 
     def action_shutdown(self) -> None:
         vm = self.selected
@@ -730,10 +858,11 @@ class VMApp(App):
 
         self.push_screen(
             EditVM(vm["name"], cur_vcpus, cur_mem, human(vm["disk"]),
-                   cur_balloon), done)
+                   cur_balloon, vm["network"]), done)
 
     @work(thread=True, group="action")
     def run_edit(self, name: str, vcpus: int, mem: int, balloon: bool,
+                 net: tuple[bool, bool] | None, lan_added: bool,
                  cur_vcpus: int, cur_mem: int, cur_balloon: bool) -> None:
         # Each pair is (ceiling, value) and the ceiling bounds the value, so
         # raise the ceiling before the value and lower the value before the
@@ -766,6 +895,20 @@ class VMApp(App):
                     severity="error", timeout=15)
                 self.refresh_vms()
                 return
+        if net is not None:
+            ok, out = set_network(name, *net)
+            if not ok:
+                self.call_from_thread(
+                    self.notify, f"network change failed:\n{out}",
+                    severity="error", timeout=15, markup=False)
+                self.refresh_vms()
+                return
+        if lan_added:
+            self.call_from_thread(
+                self.notify,
+                f"{name} has a LAN card now. Start it, then set the card up inside "
+                f"it, once:\n./guest-lan.sh {name} <login>",
+                severity="warning", timeout=40, markup=False)
         report = "reporting on" if balloon else "reporting off"
         self.call_from_thread(
             self.notify,

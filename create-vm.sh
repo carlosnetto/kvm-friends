@@ -10,9 +10,8 @@
 # path)" in CLAUDE.md), since `tailscale up` needs an interactive login URL
 # that isn't reliable to scrape from a backgrounded, non-pty SSH command.
 # Pass '' to skip it explicitly (e.g. when scripting). The 5th (RAM, in
-# MiB) defaults to 16384 — fixed for the VM's life: the balloon is never
-# inflated, it only reports free pages back to the host (see "Memory
-# management" in CLAUDE.md). The 6th (disk, in GiB) defaults to 256. The
+# MiB) defaults to 16384 — fixed for the VM's life, with no balloon
+# device (see "Memory management" in CLAUDE.md). The 6th (disk, in GiB) defaults to 256. The
 # 7th (vCPUs) defaults to 8 — fixed for the VM's life, same as RAM. The 8th
 # (an absolute path) is the folder for the qcow2, the one big file; default:
 # this folder. The seed image and console password always stay here.
@@ -188,17 +187,15 @@ fi
 cloud-localds ${SEED_NET[@]+"${SEED_NET[@]}"} "$NAME-seed.img" "$TMP/user-data" "$TMP/meta-data"
 
 # ---- create ----------------------------------------------------------------
-info "Creating VM '$NAME' (${VCPUS} vCPU, ${MEM} MiB fixed RAM + free-page reporting, ${DISK} GB disk, network: $NETWORK)"
-# --memory alone sets <memory> and <currentMemory> to the same value, so the
-# balloon starts EMPTY: the guest boots with all of $MEM and nothing ever
-# takes it away. freePageReporting is one-way — the guest hands back pages it
-# has on its free list, the host never asks for any. Do not add a setmem call
-# or boot with currentMemory < memory: that inflates the balloon and squeezes
-# the guest, which is what made the 2026-07-10 policy unstable.
+info "Creating VM '$NAME' (${VCPUS} vCPU, ${MEM} MiB fixed RAM, ${DISK} GB disk, network: $NETWORK)"
+# --memory alone sets <memory> and <currentMemory> to the same value: the guest
+# boots with all of $MEM and nothing ever takes it away. No balloon device:
+# free-page reporting is off by default since 2026-12-29 because VMs were not
+# stable enough with it. It can be switched on per VM, shut off: `e` in vm-tui.py.
 virt-install --connect qemu:///system \
   --name "$NAME" \
   --memory "$MEM" \
-  --memballoon model=virtio,freePageReporting=on,stats.period=10 \
+  --memballoon model=none \
   --vcpus "$VCPUS" \
   --disk "path=$QCOW2,format=qcow2,bus=virtio" \
   --disk "path=$PWD/$NAME-seed.img,format=raw,bus=virtio" \
